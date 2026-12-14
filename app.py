@@ -148,6 +148,9 @@ def contract(l,p,c,items):
     m.pop('[VALOR DA PARCELA, E COM VALOR POR EXTENSO]')
     m.pop('[DATA DE VENCIMENTO DAS PARCELAS ]')
     m['no valor de R$ [VALOR DA PARCELA, E COM VALOR POR EXTENSO] vencendo em [DATA DE VENCIMENTO DAS PARCELAS ]']='com os seguintes valores e vencimentos: '+ '; '.join(f"{x['number']}ª parcela: R$ {money(v)} ({ext(v)}), vencimento em {x['due']:%d/%m/%Y}" for x,v in zip(items,vals))
+    if l['notes']=='Única':
+        m['Para cada parcela descrita na\u00a0Cláusula 3, o\u00a0DEVEDOR\u00a0apresenta uma nota promissória, que custodiadas pelo\u00a0CREDOR, serão resgatadas na data de vencimento de cada parcela correspondente.'] = f'O DEVEDOR apresenta uma única nota promissória no valor total de R$ {money(total)} ({ext(total)}), com vencimento em {min(x["due"] for x in items):%d/%m/%Y}. O cronograma de pagamento da Cláusula 3 permanece aplicável. Os pagamentos serão abatidos do saldo da mesma dívida, vedada a cobrança em duplicidade. A nota será devolvida após a quitação integral.'
+        m['quando do resgate das respectivas notas promissórias pelo\u00a0DEVEDOR'] = 'conforme os vencimentos pactuados na Cláusula 3'
     b=BytesIO()
     with ZipFile(Path(__file__).with_name('modelo.docx')) as src, ZipFile(b,'w') as dst:
         for f in src.infolist():
@@ -182,7 +185,7 @@ def notes(l,p,c,items,unique):
     def para(t): return Paragraph(escape(t),body)
     for j,g in enumerate(groups):
         if j: story.append(PageBreak())
-        v=sum(x['capital']+x['interest'] for x in g); due=max(x['due'] for x in g)
+        v=sum(x['capital']+x['interest'] for x in g); due=min(x['due'] for x in g)
         content=[Paragraph('NOTA PROMISSÓRIA',heading),Spacer(1,10),Table([[para(f'Nº {l["id"]}/{j+1:03d}'),para(f'Vencimento: {due:%d/%m/%Y}'),para(f'R$ {money(v)}')]],colWidths=[130,190,175],style=TableStyle([('GRID',(0,0),(-1,-1),0.7,colors.black),('VALIGN',(0,0),(-1,-1),'MIDDLE'),('TOPPADDING',(0,0),(-1,-1),8)])),Spacer(1,16),para(f'No dia {due:%d/%m/%Y}, pagarei por esta única via de NOTA PROMISSÓRIA a {c["name"]}, CPF/CNPJ {c["tax"]}, ou à sua ordem, a quantia de R$ {money(v)} ({ext(v)}), em moeda corrente nacional.'),para(f'Praça de pagamento: {c["city"]}'),para(f'Emitente: {p["name"]}'),para(f'CPF/CNPJ: {p["tax"]}'),para(f'Endereço: {p["address"]}'),para(f'Local e data de emissão: {p["city"]}, {l["issued"]:%d/%m/%Y}'),KeepTogether([Spacer(1,85),Table([['']],colWidths=[430],rowHeights=[1],hAlign='LEFT',style=TableStyle([('LINEBELOW',(0,0),(-1,-1),0.8,colors.black)])),para('Assinatura do emitente')])]
         story.extend(content)
     SimpleDocTemplate(out,pagesize=A4,leftMargin=50,rightMargin=50,topMargin=55,bottomMargin=45).build(story)
@@ -192,15 +195,16 @@ def emit_documents(l):
     c=query('SELECT * FROM people WHERE id=%s',(l['creditor'],))[0]
     items=query('SELECT * FROM installments WHERE loan=%s ORDER BY number',(l['id'],))
     st.caption('Minutas para revisão jurídica. Revise identidade visual, testemunhas e encargos fixos do modelo. Não emita novos títulos para dívida já representada por títulos vigentes.')
-    if l['notes']=='Por parcela':
+    if l['notes'] in ('Por parcela','Única'):
         try:
             st.download_button('Emitir Termo de Confissão de Dívida',contract(l,p,c,items),f"confissao_{l['id']}.pdf",mime='application/pdf',key=f"confissao_{l['id']}")
         except Exception as e:
             st.error(f'Não foi possível gerar a confissão: {type(e).__name__}: {e}')
     else:
         st.info('Confissão bloqueada: a cláusula 4 do modelo exige uma nota por parcela. Solicite revisão do modelo.')
+    if l['notes']=='Por parcela': st.info('CONTRATO ANTERIOR: MANTIDO O MODELO ORIGINAL DE NOTAS POR PARCELA.')
     st.download_button('Emitir Nota Promissória',notes(l,p,c,items,l['notes']=='Única'),f"promissorias_{l['id']}.pdf",mime='application/pdf',key=f"nota_{l['id']}")
-st.sidebar.title('Sistema • V3.2 WEB')
+st.sidebar.title('Sistema • V3.3 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Relatórios']
 icons=['▦','♙','◆','＋','⌕','＄','▤']
@@ -291,7 +295,8 @@ elif page=='Empréstimos':
     issued=st.date_input('EMISSÃO/LIBERAÇÃO',value=today_br(),format='DD/MM/YYYY')
     penalty=st.number_input('MULTA DE REFERÊNCIA (%)',min_value=0.0)
     mora=st.number_input('MORA MENSAL DE REFERÊNCIA (%)',min_value=0.0)
-    mode=st.radio('PROMISSÓRIAS',['Por parcela','Única'])
+    mode='Única'
+    st.caption('NOTA PROMISSÓRIA ÚNICA — TOTAL FINANCIADO, PRIMEIRO VENCIMENTO.')
     method='Manual'; freq='Personalizada'
     rate=dec((dec(financed)-dec(principal))*100/dec(principal))
     st.caption('JUROS TOTAIS SOBRE O CAPITAL: '+str(rate)+'%')
@@ -320,7 +325,7 @@ elif page=='Empréstimos':
             a=next_allocated-allocated; allocated=next_allocated
             plan.append((i,d,a,v-a))
         st.success('VALORES CONFERIDOS.')
-    if plan_error: st.error(plan_error)
+    if plan_error and not (st.session_state.get('contract_saved') and total==0): st.error(plan_error)
     overdue=query("SELECT * FROM ("+VIEW+" WHERE regexp_replace(p.tax, '[^0-9]', '', 'g')=regexp_replace(%s, '[^0-9]', '', 'g')) AS debt WHERE due<%s AND saldo>0",(p['tax'],today_br()))
     if overdue: st.error('EMPRÉSTIMO BLOQUEADO: CLIENTE POSSUI DÉBITOS VENCIDOS. SALDO VENCIDO: R$ '+money(sum(x['saldo'] for x in overdue)))
     if st.button('Efetivar empréstimo',disabled=bool(overdue) or bool(plan_error)):
