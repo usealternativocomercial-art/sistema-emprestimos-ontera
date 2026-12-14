@@ -182,7 +182,7 @@ def notes(l,p,c,items,unique):
     def para(t): return Paragraph(escape(t),body)
     for j,g in enumerate(groups):
         if j: story.append(PageBreak())
-        v=sum(x['capital']+x['interest'] for x in g); due=g[-1]['due']
+        v=sum(x['capital']+x['interest'] for x in g); due=max(x['due'] for x in g)
         content=[Paragraph('NOTA PROMISSÓRIA',heading),Spacer(1,10),Table([[para(f'Nº {l["id"]}/{j+1:03d}'),para(f'Vencimento: {due:%d/%m/%Y}'),para(f'R$ {money(v)}')]],colWidths=[130,190,175],style=TableStyle([('GRID',(0,0),(-1,-1),0.7,colors.black),('VALIGN',(0,0),(-1,-1),'MIDDLE'),('TOPPADDING',(0,0),(-1,-1),8)])),Spacer(1,16),para(f'No dia {due:%d/%m/%Y}, pagarei por esta única via de NOTA PROMISSÓRIA a {c["name"]}, CPF/CNPJ {c["tax"]}, ou à sua ordem, a quantia de R$ {money(v)} ({ext(v)}), em moeda corrente nacional.'),para(f'Praça de pagamento: {c["city"]}'),para(f'Emitente: {p["name"]}'),para(f'CPF/CNPJ: {p["tax"]}'),para(f'Endereço: {p["address"]}'),para(f'Local e data de emissão: {p["city"]}, {l["issued"]:%d/%m/%Y}'),KeepTogether([Spacer(1,85),Table([['']],colWidths=[430],rowHeights=[1],hAlign='LEFT',style=TableStyle([('LINEBELOW',(0,0),(-1,-1),0.8,colors.black)])),para('Assinatura do emitente')])]
         story.extend(content)
     SimpleDocTemplate(out,pagesize=A4,leftMargin=50,rightMargin=50,topMargin=55,bottomMargin=45).build(story)
@@ -200,7 +200,7 @@ def emit_documents(l):
     else:
         st.info('Confissão bloqueada: a cláusula 4 do modelo exige uma nota por parcela. Solicite revisão do modelo.')
     st.download_button('Emitir Nota Promissória',notes(l,p,c,items,l['notes']=='Única'),f"promissorias_{l['id']}.pdf",mime='application/pdf',key=f"nota_{l['id']}")
-st.sidebar.title('Sistema • V3.0 WEB')
+st.sidebar.title('Sistema • V3.1 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Relatórios']
 icons=['▦','♙','◆','＋','⌕','＄','▤']
@@ -276,11 +276,37 @@ elif page in ['Clientes','Credores']:
 elif page=='Empréstimos':
     st.title(page); clients=query("SELECT * FROM people WHERE kind='cliente'"); creditors=query("SELECT * FROM people WHERE kind='credor'")
     if not clients or not creditors: st.warning('Cadastre cliente e credor primeiro.'); st.stop()
-    p=st.selectbox('Cliente',clients,format_func=lambda x:x['name'].upper()); c=st.selectbox('Credor',creditors,format_func=lambda x:x['name'].upper()); principal=st.number_input('Capital (R$)',min_value=0.01,value=1000.0); rate=st.number_input('Juros por período (%)',min_value=0.0,value=0.0); method=st.selectbox('Modalidade',['Simples','Price','SAC']); freq=st.selectbox('Periodicidade',['Mensal','Quinzenal','Semanal','Diária']); n=st.number_input('Parcelas',1,360,6); issued=st.date_input('Emissão/liberação',value=today_br(),format='DD/MM/YYYY'); first=st.date_input('Primeiro vencimento',today_br()+timedelta(days=30),format='DD/MM/YYYY'); penalty=st.number_input('Multa de referência (%)',min_value=0.0); mora=st.number_input('Mora mensal de referência (%)',min_value=0.0); mode=st.radio('Promissórias',['Por parcela','Única']); plan=schedule(principal,rate,n,method,first,freq); st.dataframe(pd.DataFrame([(i,d.strftime('%d/%m/%Y'),a,b) for i,d,a,b in plan],columns=['Parcela','Vencimento','Capital','Juros'])); st.write('Total: R$ '+money(sum(a+b for _,_,a,b in plan)))
+    p=st.selectbox('Cliente',clients,format_func=lambda x:x['name'].upper()); c=st.selectbox('Credor',creditors,format_func=lambda x:x['name'].upper()); principal=st.number_input('Capital (R$)',min_value=0.01,value=1000.0); rate=st.number_input('Juros por período (%)',min_value=0.0,value=20.0); method=st.selectbox('Modalidade',['Simples','Price','SAC']); freq=st.selectbox('Periodicidade',['Mensal','Quinzenal','Semanal','Diária']); n=st.number_input('Parcelas',1,360,6); issued=st.date_input('Emissão/liberação',value=today_br(),format='DD/MM/YYYY'); first=st.date_input('Primeiro vencimento',today_br()+timedelta(days=30),format='DD/MM/YYYY'); penalty=st.number_input('Multa de referência (%)',min_value=0.0); mora=st.number_input('Mora mensal de referência (%)',min_value=0.0); mode=st.radio('Promissórias',['Por parcela','Única']); plan=schedule(principal,rate,n,method,first,freq)
+    st.subheader('Personalizar parcelas')
+    st.caption('Edite o vencimento, capital e juros de cada parcela. Alterar os parâmetros do empréstimo recalcula a tabela.')
+    signature=(p['id'],c['id'],principal,rate,n,method,first,freq,issued)
+    if st.session_state.get('plan_signature')!=signature:
+        st.session_state['plan_signature']=signature
+        st.session_state['plan_revision']=st.session_state.get('plan_revision',0)+1
+    if st.button('Restaurar parcelas automáticas'):
+        st.session_state['plan_revision']=st.session_state.get('plan_revision',0)+1
+    frame=pd.DataFrame([(i,d,float(a),float(b)) for i,d,a,b in plan],columns=['PARCELA','VENCIMENTO','CAPITAL','JUROS'])
+    edited=st.data_editor(frame,hide_index=True,num_rows='fixed',disabled=['PARCELA'],key=f"plan_editor_{st.session_state['plan_revision']}",column_config={'VENCIMENTO':st.column_config.DateColumn('VENCIMENTO',format='DD/MM/YYYY',required=True),'CAPITAL':st.column_config.NumberColumn('CAPITAL (R$)',min_value=0.0,step=0.01,format='%.2f',required=True),'JUROS':st.column_config.NumberColumn('JUROS (R$)',min_value=0.0,step=0.01,format='%.2f',required=True)})
+    plan=[]; plan_error=None
+    try:
+        for i,d,a,b in edited.itertuples(index=False,name=None):
+            if pd.isna(d) or pd.isna(a) or pd.isna(b): raise ValueError()
+            if isinstance(d,datetime): d=d.date()
+            a,b=dec(a),dec(b)
+            if not a.is_finite() or not b.is_finite() or a<0 or b<0 or a+b<=0: raise ValueError()
+            plan.append((int(i),d,a,b))
+        if sum(a for _,_,a,_ in plan)!=dec(principal): plan_error='A SOMA DO CAPITAL DAS PARCELAS DEVE SER IGUAL AO CAPITAL EMPRESTADO.'
+        elif any(d<issued for _,d,_,_ in plan): plan_error='NENHUM VENCIMENTO PODE SER ANTERIOR À EMISSÃO.'
+    except (ValueError,TypeError,ArithmeticError): plan_error='PREENCHA TODAS AS PARCELAS COM DATAS E VALORES VÁLIDOS.'
+    if plan_error: st.error(plan_error)
+    if len(plan)==n:
+        st.dataframe(pd.DataFrame([(i,d.strftime('%d/%m/%Y'),money(a+b)) for i,d,a,b in plan],columns=['PARCELA','VENCIMENTO','VALOR TOTAL (R$)']),hide_index=True)
+        st.write('CAPITAL: R$ '+money(sum(a for _,_,a,_ in plan))+' | JUROS: R$ '+money(sum(b for _,_,_,b in plan)))
+        st.write('TOTAL: R$ '+money(sum(a+b for _,_,a,b in plan)))
     overdue=query("SELECT * FROM ("+VIEW+" WHERE regexp_replace(p.tax, '[^0-9]', '', 'g')=regexp_replace(%s, '[^0-9]', '', 'g')) AS debt WHERE due<%s AND saldo>0",(p['tax'],today_br()))
     if overdue: st.error('EMPRÉSTIMO BLOQUEADO: CLIENTE POSSUI DÉBITOS VENCIDOS. SALDO VENCIDO: R$ '+money(sum(x['saldo'] for x in overdue)))
-    if st.button('Efetivar empréstimo',disabled=bool(overdue)):
-        if first<issued: st.error('Vencimento anterior à emissão.')
+    if st.button('Efetivar empréstimo',disabled=bool(overdue) or bool(plan_error)):
+        if plan_error: st.error(plan_error)
         else:
             with db() as conn:
                 conn.execute('SELECT id FROM people WHERE id=%s FOR UPDATE',(p['id'],))
@@ -292,6 +318,7 @@ elif page=='Empréstimos':
                 for i,d,a,b in plan: conn.execute('INSERT INTO installments(loan,number,due,capital,interest) VALUES (%s,%s,%s,%s,%s)',(code,i,d,a,b))
             st.session_state['contract_selected']=code
             st.session_state['contract_saved']=code
+            st.session_state['plan_revision']=st.session_state.get('plan_revision',0)+1
             st.rerun()
     if st.session_state.get('contract_saved'):
         saved=st.session_state['contract_saved']
