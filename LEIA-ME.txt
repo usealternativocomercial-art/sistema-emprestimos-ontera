@@ -1,0 +1,10 @@
+SISTEMA V3.0 WEB - STREAMLIT COMMUNITY CLOUD
+1. Crie um repositorio PRIVADO no GitHub. Envie app.py, modelo.docx, requirements.txt, .gitignore e .streamlit/config.toml (preserve a pasta). Revise o modelo antes de enviar: pode conter dados pessoais.
+2. Em share.streamlit.io, crie um app a partir do repositorio, branch main, arquivo app.py. Escolha Python 3.12 se disponivel.
+3. Em Advanced settings / Secrets, configure:
+DATABASE_URL = "COLE_A_URI_DO_SUPABASE_AQUI"
+ADMIN_PASSWORD = "ESCOLHA_UMA_SENHA_FORTE_E_EXCLUSIVA"
+Use preferencialmente a URI Session pooler do Supabase (IPv4, porta 5432). Nao envie credenciais ao GitHub. O usuario interno e admin.
+4. Mantenha o aplicativo privado durante os testes. Verifique login, cadastros, anexos, PDFs e relatorios com uma base de teste antes de conectar a base real. Faca backup antes de conectar: o app executa migracoes automaticamente.
+5. A hospedagem gratuita pode hibernar e tem limites de recursos. O login interno e compartilhado e nao tem controle individual de permissoes ou auditoria completa; nao exponha dados reais publicamente sem revisar a seguranca e adequacao a LGPD.
+A versao preserva o codigo V2.8 com ajustes de conexao TLS, fuso brasileiro e configuracao de hospedagem. Nao foi testada em servidor real.
