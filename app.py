@@ -204,10 +204,10 @@ def emit_documents(l):
         st.info('Confissão bloqueada: a cláusula 4 do modelo exige uma nota por parcela. Solicite revisão do modelo.')
     if l['notes']=='Por parcela': st.info('CONTRATO ANTERIOR: MANTIDO O MODELO ORIGINAL DE NOTAS POR PARCELA.')
     st.download_button('Emitir Nota Promissória',notes(l,p,c,items,l['notes']=='Única'),f"promissorias_{l['id']}.pdf",mime='application/pdf',key=f"nota_{l['id']}")
-st.sidebar.title('Sistema • V3.3 WEB')
+st.sidebar.title('Sistema • V3.4 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
-pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Relatórios']
-icons=['▦','♙','◆','＋','⌕','＄','▤']
+pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios']
+icons=['▦','♙','◆','＋','⌕','＄','▣','▤']
 if 'nav_page' not in st.session_state: st.session_state.nav_page=pages[0]
 for label,icon in zip(pages,icons):
     if st.sidebar.button(icon+'  '+label.upper(),key='nav_'+label,type='primary' if st.session_state.nav_page==label else 'secondary',use_container_width=True):
@@ -390,21 +390,68 @@ elif page=='Financeiro':
     st.metric('SALDO EM ABERTO','R$ '+money(sum(x['saldo'] for x in pending)))
     if pending: st.dataframe(pd.DataFrame([{'CONTRATO':x['loan'],'CLIENTE':x['cliente'].upper(),'PARCELA':x['number'],'VENCIMENTO':x['due'].strftime('%d/%m/%Y'),'SALDO':'R$ '+money(x['saldo']),'SITUAÇÃO':status(x).upper()} for x in pending]),hide_index=True)
     else: st.info('NENHUM DÉBITO EM ABERTO PARA ESTE CPF.')
+    if st.session_state.pop('payment_saved',False): st.success('BAIXA REGISTRADA COM SUCESSO.')
     if pending:
         r=st.selectbox('Parcela',pending,format_func=lambda x:f"{x['loan']} / {x['number']} - {x['cliente']} - R$ {money(x['saldo'])}")
-        with st.form('pay'):
-            dt=st.date_input('Data do pagamento',format='DD/MM/YYYY'); amount=st.number_input('Valor recebido',min_value=0.0); charges=st.number_input('Encargos aprovados manualmente',min_value=0.0); discount=st.number_input('Desconto',min_value=0.0); memo=st.text_input('Observação / justificativa')
-            if st.form_submit_button('Registrar baixa'):
-                a,b,d=map(dec,[amount,charges,discount])
+        key=f"pay_{r['id']}_{st.session_state.get('pay_revision',0)}"
+        with st.container(border=True):
+            dt=st.date_input('Data do pagamento',format='DD/MM/YYYY',key=key+'_date')
+            a1,a2=st.columns(2)
+            a1.metric('Valor original da parcela','R$ '+money(r['capital']+r['interest']))
+            a2.metric('Saldo atual antes dos novos encargos','R$ '+money(r['saldo']))
+            a1,a2=st.columns(2)
+            charges=a1.number_input('Juros / multas / encargos (R$)',min_value=0.0,step=0.01,key=key+'_charges')
+            gross=r['saldo']+dec(charges)
+            a2.metric('Total com encargos','R$ '+money(gross))
+            a1,a2=st.columns(2)
+            discount=a1.number_input('Desconto (R$)',min_value=0.0,step=0.01,key=key+'_discount')
+            total=gross-dec(discount)
+            a2.metric('Total a receber','R$ '+money(total))
+            if st.button('Preencher valor integral',key=key+'_fill'):
+                st.session_state[key+'_amount']=float(max(Decimal(0),total))
+            amount=st.number_input('Valor recebido (R$)',min_value=0.0,step=0.01,key=key+'_amount')
+            st.metric('Saldo restante após a baixa','R$ '+money(max(Decimal(0),total-dec(amount))))
+            memo=st.text_input('Observação / justificativa',key=key+'_memo')
+            valid=total>=0 and dec(amount)<=total and dec(amount)+dec(discount)>0 and dt<=today_br() and (not (dec(charges) or dec(discount)) or bool(memo.strip()))
+            if not valid: st.caption('CONFIRA O VALOR, A DATA E INFORME JUSTIFICATIVA PARA ENCARGOS OU DESCONTOS.')
+            if st.button('Registrar baixa',key=key+'_save',disabled=not valid):
+                a,b,d=map(dec,[amount,charges,discount]); saved=False
                 with db() as conn:
                     conn.execute('SELECT id FROM installments WHERE id=%s FOR UPDATE',(r['id'],)); current=conn.execute(VIEW+' WHERE i.id=%s',(r['id'],)).fetchone()
-                    if current is None or a+d<=0 or a+d>current['saldo']+b or dt>today_br() or ((b or d) and not memo): st.error('Confira valores, data e justificativa.')
-                    else: conn.execute('INSERT INTO payments(installment,paid,amount,charges,discount,memo) VALUES (%s,%s,%s,%s,%s,%s)',(r['id'],dt,a,b,d,memo.upper())); st.success('Baixa registrada. Atualize a tela.')
+                    if current is None or current['saldo']!=r['saldo'] or current['saldo']<=0 or a+d<=0 or a+d>current['saldo']+b or dt>today_br() or ((b or d) and not memo.strip()): st.error('SALDO ALTERADO OU DADOS INVÁLIDOS. ATUALIZE A CONSULTA.')
+                    else:
+                        conn.execute('INSERT INTO payments(installment,paid,amount,charges,discount,memo) VALUES (%s,%s,%s,%s,%s,%s)',(r['id'],dt,a,b,d,memo.upper())); saved=True
+                if saved:
+                    st.session_state['payment_saved']=True
+                    st.session_state['pay_revision']=st.session_state.get('pay_revision',0)+1
+                    st.rerun()
     payments=query("SELECT pay.* FROM payments pay JOIN installments i ON i.id=pay.installment JOIN loans l ON l.id=i.loan JOIN people p ON p.id=l.client WHERE regexp_replace(p.tax, '[^0-9]', '', 'g')=%s ORDER BY pay.id DESC",(digits,)); st.subheader('Histórico'); st.dataframe(upper_frame(pd.DataFrame([{'PAGAMENTO':x['id'],'DATA':x['paid'],'VALOR':x['amount'],'ENCARGOS':x['charges'],'DESCONTO':x['discount'],'OBSERVAÇÃO':x['memo'],'ESTORNADO':'SIM' if x['reversed'] else 'NÃO'} for x in payments])),hide_index=True)
     active=[x for x in payments if not x['reversed']]
     if active:
         x=st.selectbox('Pagamento para estornar',active,format_func=lambda x:f"#{x['id']} - R$ {money(x['amount'])}")
         if st.checkbox('Confirmo o estorno') and st.button('Estornar'): query('UPDATE payments SET reversed=true WHERE id=%s',(x['id'],)); st.rerun()
+
+elif page=='Controle de caixa':
+    st.title('Controle de caixa')
+    st.caption('ENTRADAS EFETIVAMENTE RECEBIDAS, PELA DATA DO PAGAMENTO. ESTORNOS NÃO COMPÕEM O TOTAL. NÃO REPRESENTA SALDO BANCÁRIO OU LUCRO.')
+    a,b=st.columns(2)
+    start=a.date_input('Data inicial',value=today_br().replace(day=1),format='DD/MM/YYYY',key='cash_start')
+    end=b.date_input('Data final',value=today_br(),format='DD/MM/YYYY',key='cash_end')
+    if start>end: st.error('PERÍODO INVÁLIDO.'); st.stop()
+    cash=query("""SELECT pay.id,pay.paid,pay.amount,pay.charges,pay.discount,pay.memo,pay.reversed,i.loan,i.number,p.name AS cliente FROM payments pay JOIN installments i ON i.id=pay.installment JOIN loans l ON l.id=i.loan JOIN people p ON p.id=l.client WHERE pay.paid BETWEEN %s AND %s ORDER BY pay.paid DESC,pay.id DESC""",(start,end))
+    active=[x for x in cash if not x['reversed']]
+    a,b,c=st.columns(3)
+    a.metric('Total recebido','R$ '+money(sum(x['amount'] for x in active)))
+    b.metric('Recebimentos',sum(x['amount']>0 for x in active))
+    c.metric('Valores estornados','R$ '+money(sum(x['amount'] for x in cash if x['reversed'])))
+    show=st.checkbox('Exibir também pagamentos estornados')
+    display=cash if show else active
+    if display:
+        df=upper_frame(pd.DataFrame([{'DATA':x['paid'].strftime('%d/%m/%Y'),'CONTRATO':x['loan'],'PARCELA':x['number'],'CLIENTE':x['cliente'],'RECEBIDO (R$)':float(x['amount']),'ENCARGOS LANÇADOS (R$)':float(x['charges']),'DESCONTO (R$)':float(x['discount']),'SITUAÇÃO':'ESTORNADO' if x['reversed'] else 'ATIVO','OBSERVAÇÃO':x['memo']} for x in display]))
+        st.dataframe(df,hide_index=True,column_config={col:st.column_config.NumberColumn(format='R$ %.2f') for col in df.columns if col.endswith('(R$)')})
+        st.download_button('Exportar caixa em Excel',excel(df),'controle_caixa.xlsx')
+    else: st.info('NENHUM RECEBIMENTO NO PERÍODO.')
+    st.caption('CONTRATOS EXCLUÍDOS DEFINITIVAMENTE TAMBÉM DEIXAM DE APARECER NO CAIXA. ENCARGOS LANÇADOS NÃO SÃO NECESSARIAMENTE RECEBIDOS INTEGRALMENTE.')
 
 else:
     st.title('Relatórios gerenciais')
