@@ -246,6 +246,8 @@ def signature_panel(l,p,c,items):
             name=st.text_input('NOME COMPLETO',value=person.get('name') or '',key=f'sn_{lid}_{i}').strip().upper()
             s={'action':'SIGN' if i<2 else 'SIGN_AS_A_WITNESS'}
             if i==0:
+                s['security_verifications']=[{'type':'MANUAL'}]
+                st.info('VALIDAÇÃO DE IDENTIDADE OBRIGATÓRIA: DOCUMENTO COM FOTO E SELFIE, COM APROVAÇÃO MANUAL NO AUTENTIQUE.')
                 channel=st.radio('ENVIO',['E-mail','WhatsApp','SMS','Link de assinatura'],horizontal=True,key=f'sc2_{lid}_{i}')
                 email=st.text_input('E-MAIL (PARA ENVIO POR E-MAIL)',value=person.get('email') or '',key=f'se_{lid}_{i}').strip()
                 phone=st.text_input('TELEFONE COM DDD (PARA SMS OU WHATSAPP)',value=person.get('phone') or '',key=f'sp_{lid}_{i}').strip()
@@ -326,7 +328,7 @@ def emit_documents(l):
     if l['notes']=='Por parcela': st.info('CONTRATO ANTERIOR: MANTIDO O MODELO ORIGINAL DE NOTAS POR PARCELA.')
     st.download_button('Emitir Nota Promissória',notes(l,p,c,items,l['notes']=='Única'),f"promissorias_{l['id']}.pdf",mime='application/pdf',key=f"nota_{l['id']}")
     signature_panel(l,p,c,items)
-st.sidebar.title('Sistema • V3.5.2 WEB')
+st.sidebar.title('Sistema • V3.5.3 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas']
 icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎']
