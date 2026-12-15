@@ -101,6 +101,8 @@ with db() as conn:
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS people_client_code_unique ON people(client_code)")
     conn.execute("UPDATE people SET client_code=nextval('client_code_seq') WHERE kind='cliente' AND client_code IS NULL")
 
+query("""CREATE TABLE IF NOT EXISTS signature_requests(loan integer PRIMARY KEY REFERENCES loans(id), state text NOT NULL, remote_id text, details jsonb, created_at timestamptz DEFAULT now());""")
+
 def attachment_inputs(key):
     docs=st.file_uploader('ANEXAR DOCUMENTOS',type=['pdf','png','jpg','jpeg'],accept_multiple_files=True,key=key+'_docs')
     photo=st.file_uploader('ANEXAR SELFIE',type=['png','jpg','jpeg'],key=key+'_photo')
@@ -190,6 +192,103 @@ def notes(l,p,c,items,unique):
         story.extend(content)
     SimpleDocTemplate(out,pagesize=A4,leftMargin=50,rightMargin=50,topMargin=55,bottomMargin=45).build(story)
     return out.getvalue()
+def autentique_request(payload, pdf=None):
+    import requests, json
+    headers={'Authorization':'Bearer '+str(config('AUTENTIQUE_API_TOKEN'))}
+    url='https://api.autentique.com.br/v2/graphql'
+    if pdf is None:
+        r=requests.post(url,headers=headers,json=payload,timeout=30)
+    else:
+        r=requests.post(url,headers=headers,data={'operations':json.dumps(payload),'map':json.dumps({'file':['variables.file']})},files={'file':('contrato.pdf',pdf,'application/pdf')},timeout=60)
+    r.raise_for_status(); result=r.json()
+    if result.get('errors') or not result.get('data'): raise ValueError('API recusou a operação; confira o painel Autentique.')
+    return result['data']
+
+def combined_pdf(l,p,c,items):
+    from pypdf import PdfWriter
+    writer=PdfWriter()
+    for content in (contract(l,p,c,items),notes(l,p,c,items,l['notes']=='Única')):
+        writer.append(BytesIO(content))
+    out=BytesIO(); writer.write(out); writer.close(); return out.getvalue()
+
+def signature_panel(l,p,c,items):
+    import re, json
+    from psycopg.types.json import Jsonb
+    lid=l['id']
+    st.subheader('ASSINATURA ELETRÔNICA — AUTENTIQUE')
+    existing=query('SELECT * FROM signature_requests WHERE loan=%s',(lid,))
+    if existing:
+        st.info('SOLICITAÇÃO JÁ REGISTRADA. CONSULTE O MENU ASSINATURAS.'); return
+    if not config('AUTENTIQUE_API_TOKEN'):
+        st.info('Configure AUTENTIQUE_API_TOKEN nos Secrets para habilitar o envio.'); return
+    if l['notes']!='Única' or not items:
+        st.warning('Envio combinado disponível somente para contratos com promissória única.'); return
+    try: pdf=combined_pdf(l,p,c,items)
+    except Exception: st.error('Não foi possível preparar o PDF combinado.'); return
+    st.download_button('CONFERIR PDF COMBINADO',pdf,f'ontera_{lid}.pdf',mime='application/pdf',key=f'combined_{lid}')
+    with st.form(f'sign_form_{lid}'):
+        signers=[]; contacts=[]; valid=True
+        for i,(role,person) in enumerate([('CLIENTE',p),('CREDOR / REPRESENTANTE',c),('TESTEMUNHA 1',{}),('TESTEMUNHA 2',{})]):
+            st.markdown('**'+role+'**')
+            name=st.text_input('NOME',value=person.get('name') or '',key=f'sn_{lid}_{i}').strip()
+            channel=st.radio('ENVIO',['E-mail','WhatsApp','SMS','Link por e-mail'],horizontal=True,key=f'sc_{lid}_{i}')
+            email=st.text_input('E-MAIL',value=person.get('email') or '',key=f'se_{lid}_{i}').strip()
+            phone=st.text_input('TELEFONE COM DDD',value=person.get('phone') or '',key=f'sp_{lid}_{i}').strip()
+            s={'action':'SIGN' if i<2 else 'SIGN_AS_A_WITNESS'}
+            if channel in ('E-mail','Link por e-mail'):
+                valid=valid and bool(re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email)); s['email']=email; contacts.append(email.lower())
+                if channel=='Link por e-mail': s.update(name=name,delivery_method='DELIVERY_METHOD_LINK')
+            else:
+                digits=re.sub(r'\D','',phone)
+                if len(digits) in (10,11): digits='55'+digits
+                valid=valid and len(digits) in (12,13) and digits.startswith('55'); s.update(phone='+'+digits,delivery_method='DELIVERY_METHOD_WHATSAPP' if channel=='WhatsApp' else 'DELIVERY_METHOD_SMS'); contacts.append(digits)
+            valid=valid and bool(name); signers.append(s)
+        confirmed=st.checkbox('CONFIRMO OS QUATRO DESTINATÁRIOS, O PDF E QUE NÃO EXISTE SOLICITAÇÃO OU TÍTULO DUPLICADO.')
+        submit=st.form_submit_button('SOLICITAR ASSINATURA')
+    if not submit: return
+    if not confirmed or not valid or len(set(contacts))!=4:
+        st.error('Confirme o envio e informe quatro contatos válidos e distintos.'); return
+    with db() as conn:
+        reserved=conn.execute("INSERT INTO signature_requests(loan,state) VALUES(%s,'ENVIANDO') ON CONFLICT DO NOTHING RETURNING loan",(lid,)).fetchone()
+    if not reserved: st.warning('Solicitação já registrada.'); return
+    mutation='mutation($document: DocumentInput!, $signers: [SignerInput!]!, $file: Upload!) { createDocument(document:$document, signers:$signers, file:$file) { id name signatures { public_id name email action { name } link { short_link } } } }'
+    try:
+        with st.spinner('ENVIANDO AO AUTENTIQUE...'):
+            result=autentique_request({'query':mutation,'variables':{'document':{'name':f'ONTERA CONTRATO {lid}'},'signers':signers,'file':None}},pdf)['createDocument']
+            if not result or not result.get('id'): raise ValueError('Sem protocolo')
+            query("UPDATE signature_requests SET remote_id=%s,state='ENVIADO',details=%s WHERE loan=%s",(result['id'],Jsonb(result),lid))
+    except Exception:
+        query("UPDATE signature_requests SET state='CONFERIR NO AUTENTIQUE' WHERE loan=%s",(lid,))
+        st.error('Envio não confirmado. Confira o painel Autentique antes de qualquer nova tentativa.'); return
+    st.success('Solicitação registrada no Autentique.'); st.rerun()
+
+def signatures_page():
+    import json
+    st.title('ASSINATURAS')
+    entries=query('SELECT * FROM signature_requests ORDER BY created_at DESC')
+    if not entries: st.info('Nenhuma solicitação registrada.'); return
+    for entry in entries:
+        lid=entry['loan']; remote=entry['remote_id']
+        with st.expander(f"CONTRATO {lid} — {entry['state']}"):
+            st.write('PROTOCOLO:',remote or 'NÃO CONFIRMADO')
+            if not remote: st.warning('Confira o painel Autentique. Reenvio automático bloqueado.'); continue
+            if st.button('ATUALIZAR SITUAÇÃO',key=f'refresh_sig_{lid}'):
+                try:
+                    from psycopg.types.json import Jsonb
+                    q='query { document(id:'+json.dumps(remote)+') { id name files { signed } signatures { public_id name email action { name } link { short_link } signed { created_at } rejected { created_at } } } }'
+                    result=autentique_request({'query':q})['document']; sig=result['signatures']
+                    state='RECUSADO' if any(x.get('rejected') for x in sig) else 'ASSINADO' if len(sig)==4 and all(x.get('signed') for x in sig) else 'PENDENTE'
+                    query('UPDATE signature_requests SET state=%s,details=%s WHERE loan=%s',(state,Jsonb(result),lid)); st.rerun()
+                except Exception: st.error('Não foi possível consultar o Autentique.')
+            details=entry['details'] or {}
+            for s in details.get('signatures',[]):
+                st.write(s.get('name') or s.get('email') or 'SIGNATÁRIO', '—', 'ASSINADO' if s.get('signed') else 'RECUSADO' if s.get('rejected') else 'PENDENTE / NÃO CONSULTADO')
+                link=(s.get('link') or {}).get('short_link')
+                if link: st.code(link,language=None)
+            if entry['state']=='ASSINADO' and (details.get('files') or {}).get('signed'):
+                st.link_button('ABRIR PDF ASSINADO',details['files']['signed'])
+            st.link_button('PAINEL AUTENTIQUE','https://painel.autentique.com.br/')
+
 def emit_documents(l):
     p=query('SELECT * FROM people WHERE id=%s',(l['client'],))[0]
     c=query('SELECT * FROM people WHERE id=%s',(l['creditor'],))[0]
@@ -204,10 +303,11 @@ def emit_documents(l):
         st.info('Confissão bloqueada: a cláusula 4 do modelo exige uma nota por parcela. Solicite revisão do modelo.')
     if l['notes']=='Por parcela': st.info('CONTRATO ANTERIOR: MANTIDO O MODELO ORIGINAL DE NOTAS POR PARCELA.')
     st.download_button('Emitir Nota Promissória',notes(l,p,c,items,l['notes']=='Única'),f"promissorias_{l['id']}.pdf",mime='application/pdf',key=f"nota_{l['id']}")
-st.sidebar.title('Sistema • V3.4 WEB')
+    signature_panel(l,p,c,items)
+st.sidebar.title('Sistema • V3.5 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
-pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios']
-icons=['▦','♙','◆','＋','⌕','＄','▣','▤']
+pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas']
+icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎']
 if 'nav_page' not in st.session_state: st.session_state.nav_page=pages[0]
 for label,icon in zip(pages,icons):
     if st.sidebar.button(icon+'  '+label.upper(),key='nav_'+label,type='primary' if st.session_state.nav_page==label else 'secondary',use_container_width=True):
@@ -369,7 +469,7 @@ elif page=='Consultar contratos':
             emit_documents(l)
             st.warning('A EXCLUSÃO REMOVE DEFINITIVAMENTE O CONTRATO, PARCELAS, PAGAMENTOS E ESTORNOS. NÃO CANCELA DOCUMENTOS JÁ ASSINADOS.')
             if st.checkbox('CONFIRMO A EXCLUSÃO DEFINITIVA',key=f'confirm_loan_{selected}'):
-                if st.button('EXCLUIR CONTRATO',key=f'delete_loan_{selected}'):
+                if st.button('EXCLUIR CONTRATO',key=f'delete_loan_{selected}',disabled=bool(query('SELECT loan FROM signature_requests WHERE loan=%s',(selected,)))):
                     with db() as conn:
                         conn.execute('SELECT id FROM loans WHERE id=%s FOR UPDATE',(selected,))
                         conn.execute('SELECT id FROM installments WHERE loan=%s ORDER BY id FOR UPDATE',(selected,))
@@ -379,6 +479,8 @@ elif page=='Consultar contratos':
                     if st.session_state.get('contract_saved')==selected: st.session_state.pop('contract_saved',None)
                     st.rerun()
     if not ls: st.info('Nenhum contrato encontrado para este CPF.')
+elif page=='Assinaturas':
+    signatures_page()
 elif page=='Financeiro':
     st.title(page)
     term=st.text_input('CPF DO DEVEDOR',placeholder='000.000.000-00').strip()
