@@ -147,6 +147,7 @@ def replace_xml(raw,mapping):
 def contract(l,p,c,items):
     total=sum(x['capital']+x['interest'] for x in items); vals=[x['capital']+x['interest'] for x in items]; d=l['issued']; months='janeiro fevereiro março abril maio junho julho agosto setembro outubro novembro dezembro'.split()
     m={'[CODIGO 6 DIG ALEATORIO]':str(l['id']),'[NOME COMPLETO DO DEVEDOR]':p['name'],'[ENDEREÇO COMPLETO DO DEVEDOR]':p['address'],'[CPF DO DEVEDOR]':p['tax'],'[RG DO DEVEDOR]':p['rg'],'[VALOR TOTAL DA DIVIDA]':money(total),'[VALOR TOTAL DA DIVIDA POR EXTENSO]':ext(total),'[NUMERO DE PARCELAS CONFORME O CONTRATO CADASTRADO':str(len(items)),'[VALOR DA PARCELA, E COM VALOR POR EXTENSO]':money(vals[0])+' ('+ext(vals[0])+')' if len(set(vals))==1 else 'variável, conforme cronograma anexo','[DATA DE VENCIMENTO DAS PARCELAS ]':'conforme cronograma anexo','[DIA]':str(d.day),'[MÊS]':'de '+months[d.month-1]+' de','[ANO]':str(d.year),'ONTERA AGROPECUARIA HOLDING LTDA':c['name'],'pessoa jurídica de direito privado':c['qualification'],'AVENIDA PAULISTA, 726 - SALA 1202, BELA VISTA - SÃO PAULO/SP, CEP: 01.310-100':c['address'],'CNPJ/MF sob nº 52.404.676/0001-44':('CPF' if len(''.join(filter(str.isdigit,c['tax'])))==11 else 'CNPJ')+' sob nº '+c['tax']}
+    m.update({'Geraldo Magela Ferreira':'GERALDO MAGELA FERREIRA','Elysna C Machado':'ELYSNA C MACHADO'})
     m.pop('[VALOR DA PARCELA, E COM VALOR POR EXTENSO]')
     m.pop('[DATA DE VENCIMENTO DAS PARCELAS ]')
     m['no valor de R$ [VALOR DA PARCELA, E COM VALOR POR EXTENSO] vencendo em [DATA DE VENCIMENTO DAS PARCELAS ]']='com os seguintes valores e vencimentos: '+ '; '.join(f"{x['number']}ª parcela: R$ {money(v)} ({ext(v)}), vencimento em {x['due']:%d/%m/%Y}" for x,v in zip(items,vals))
@@ -241,9 +242,9 @@ def signature_panel(l,p,c,items):
     st.download_button('CONFERIR PDF COMBINADO',pdf,f'ontera_{lid}.pdf',mime='application/pdf',key=f'combined_{lid}')
     with st.form(f'sign_form_{lid}'):
         signers=[]; valid=True; names=[]
-        for i,(role,person) in enumerate([('CLIENTE',p),('CREDOR / REPRESENTANTE',c),('TESTEMUNHA 1',{}),('TESTEMUNHA 2',{})]):
+        for i,(role,person) in enumerate([('CLIENTE',p),('CREDOR / REPRESENTANTE',c),('TESTEMUNHA 1',{'name':'GERALDO MAGELA FERREIRA'}),('TESTEMUNHA 2',{'name':'ELYSNA C MACHADO'})]):
             st.markdown('**'+role+'**')
-            name=st.text_input('NOME COMPLETO',value=person.get('name') or '',key=f'sn_{lid}_{i}').strip().upper()
+            name=st.text_input('NOME COMPLETO',value=person.get('name') or '',key=f'sn_{lid}_{i}',disabled=i>=2).strip().upper()
             s={'action':'SIGN' if i<2 else 'SIGN_AS_A_WITNESS'}
             if i==0:
                 s['security_verifications']=[{'type':'MANUAL'}]
@@ -285,11 +286,11 @@ def signature_panel(l,p,c,items):
 def signatures_page():
     import json
     st.title('ASSINATURAS')
-    entries=query('SELECT * FROM signature_requests ORDER BY created_at DESC')
+    entries=query('SELECT sr.*, p.name AS debtor_name FROM signature_requests sr LEFT JOIN loans l ON l.id=sr.loan LEFT JOIN people p ON p.id=l.client ORDER BY sr.created_at DESC')
     if not entries: st.info('Nenhuma solicitação registrada.'); return
     for entry in entries:
         lid=entry['loan']; remote=entry['remote_id']
-        with st.expander(f"CONTRATO {lid} — {entry['state']}"):
+        with st.expander(f"CONTRATO {lid} — {(entry['debtor_name'] or 'CLIENTE NÃO LOCALIZADO').upper()} — {entry['state']}"):
             st.write('PROTOCOLO:',remote or 'NÃO CONFIRMADO')
             if not remote: st.warning('Confira o painel Autentique. Reenvio automático bloqueado.'); continue
             if st.button('ATUALIZAR SITUAÇÃO',key=f'refresh_sig_{lid}'):
@@ -328,13 +329,17 @@ def emit_documents(l):
     if l['notes']=='Por parcela': st.info('CONTRATO ANTERIOR: MANTIDO O MODELO ORIGINAL DE NOTAS POR PARCELA.')
     st.download_button('Emitir Nota Promissória',notes(l,p,c,items,l['notes']=='Única'),f"promissorias_{l['id']}.pdf",mime='application/pdf',key=f"nota_{l['id']}")
     signature_panel(l,p,c,items)
-st.sidebar.title('Sistema • V3.5.3 WEB')
+st.sidebar.title('Sistema • V3.5.4 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas']
 icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎']
 if 'nav_page' not in st.session_state: st.session_state.nav_page=pages[0]
 for label,icon in zip(pages,icons):
     if st.sidebar.button(icon+'  '+label.upper(),key='nav_'+label,type='primary' if st.session_state.nav_page==label else 'secondary',use_container_width=True):
+        
+        if label=='Empréstimos':
+            st.session_state['loan_reset_pending']=True
+            st.session_state.pop('contract_saved',None)
         st.session_state.nav_page=label; st.rerun()
 page=st.session_state.nav_page
 if st.sidebar.button('Sair'): st.session_state.clear(); st.rerun()
@@ -403,6 +408,13 @@ elif page in ['Clientes','Credores']:
                         st.rerun()
 elif page=='Empréstimos':
     st.title(page)
+    if st.session_state.pop('loan_reset_pending',False):
+        for k in list(st.session_state.keys()):
+            if k.startswith(('loan_form_', 'manual_due_', 'manual_value_')) or k=='loan_cpf':
+                del st.session_state[k]
+    saved=st.session_state.pop('contract_saved',None)
+    if saved:
+        st.success(f'CONTRATO {saved} CRIADO COM SUCESSO! ACESSE CONSULTAR CONTRATOS PARA EMITIR DOCUMENTOS E SOLICITAR ASSINATURA.')
     term=st.text_input('CPF DO CLIENTE',placeholder='000.000.000-00',key='loan_cpf').strip()
     digits=''.join(filter(str.isdigit,term))
     if len(digits)!=11 or any(not (ch.isdigit() or ch in '.- ') for ch in term):
@@ -412,16 +424,21 @@ elif page=='Empréstimos':
     p=clients[0]; st.success('CLIENTE: '+p['name'].upper())
     creditors=query("SELECT * FROM people WHERE kind='credor'")
     if not creditors: st.warning('CADASTRE UM CREDOR PRIMEIRO.'); st.stop()
-    c=st.selectbox('CREDOR',creditors,format_func=lambda x:x['name'].upper())
-    principal=st.number_input('CAPITAL EMPRESTADO (R$)',min_value=0.01,value=1000.0,step=0.01,format='%.2f')
-    financed=st.number_input('TOTAL FINANCIADO (R$)',min_value=0.01,value=1200.0,step=0.01,format='%.2f')
-    n=st.number_input('QUANTIDADE DE PARCELAS',1,360,3)
-    issued=st.date_input('EMISSÃO/LIBERAÇÃO',value=today_br(),format='DD/MM/YYYY')
-    penalty=st.number_input('MULTA DE REFERÊNCIA (%)',min_value=0.0)
-    mora=st.number_input('MORA MENSAL DE REFERÊNCIA (%)',min_value=0.0)
+    c=st.selectbox('CREDOR',creditors,format_func=lambda x:x['name'].upper(),index=None,key='loan_form_creditor')
+    principal=st.number_input('CAPITAL EMPRESTADO (R$)',min_value=0.01,value=None,step=0.01,format='%.2f',key='loan_form_principal')
+    financed=st.number_input('TOTAL FINANCIADO (R$)',min_value=0.01,value=None,step=0.01,format='%.2f',key='loan_form_financed')
+    n=st.number_input('QUANTIDADE DE PARCELAS',min_value=1,max_value=360,value=None,step=1,key='loan_form_n')
+    issued=st.date_input('EMISSÃO/LIBERAÇÃO',value=None,format='DD/MM/YYYY',key='loan_form_issued')
+    penalty=st.number_input('MULTA DE REFERÊNCIA (%)',min_value=0.0,value=None,key='loan_form_penalty')
+    mora=st.number_input('MORA MENSAL DE REFERÊNCIA (%)',min_value=0.0,value=None,key='loan_form_mora')
     mode='Única'
     st.caption('NOTA PROMISSÓRIA ÚNICA — TOTAL FINANCIADO, PRIMEIRO VENCIMENTO.')
     method='Manual'; freq='Personalizada'
+    if any(x is None for x in (c,principal,financed,n,issued)):
+        st.info('PREENCHA CREDOR, CAPITAL, TOTAL FINANCIADO, QUANTIDADE E DATA DE EMISSÃO.')
+        st.stop()
+    penalty=penalty if penalty is not None else 0.0
+    mora=mora if mora is not None else 0.0
     rate=dec((dec(financed)-dec(principal))*100/dec(principal))
     st.caption('JUROS TOTAIS SOBRE O CAPITAL: '+str(rate)+'%')
     st.subheader('PREENCHIMENTO MANUAL DAS PARCELAS')
@@ -430,8 +447,8 @@ elif page=='Empréstimos':
     for i in range(1,n+1):
         cols=st.columns([1,3,3]); cols[0].write(f'PARCELA {i:02d}')
         d=cols[1].date_input('VENCIMENTO',value=None,format='DD/MM/YYYY',key=f'manual_due_{p["id"]}_{revision}_{i}')
-        v=cols[2].number_input('VALOR (R$)',min_value=0.0,value=0.0,step=0.01,format='%.2f',key=f'manual_value_{p["id"]}_{revision}_{i}')
-        rows.append((i,d,dec(v)))
+        v=cols[2].number_input('VALOR (R$)',min_value=0.0,value=None,step=0.01,format='%.2f',key=f'manual_value_{p["id"]}_{revision}_{i}')
+        rows.append((i,d,dec(v if v is not None else 0)))
     total=sum((v for _,_,v in rows),Decimal(0)); target=dec(financed); capital=dec(principal)
     st.write('TOTAL FINANCIADO: R$ '+money(target))
     st.write('SOMA DAS PARCELAS: R$ '+money(total))
@@ -449,7 +466,7 @@ elif page=='Empréstimos':
             a=next_allocated-allocated; allocated=next_allocated
             plan.append((i,d,a,v-a))
         st.success('VALORES CONFERIDOS.')
-    if plan_error and not (st.session_state.get('contract_saved') and total==0): st.error(plan_error)
+    if plan_error: st.error(plan_error)
     overdue=query("SELECT * FROM ("+VIEW+" WHERE regexp_replace(p.tax, '[^0-9]', '', 'g')=regexp_replace(%s, '[^0-9]', '', 'g')) AS debt WHERE due<%s AND saldo>0",(p['tax'],today_br()))
     if overdue: st.error('EMPRÉSTIMO BLOQUEADO: CLIENTE POSSUI DÉBITOS VENCIDOS. SALDO VENCIDO: R$ '+money(sum(x['saldo'] for x in overdue)))
     if st.button('Efetivar empréstimo',disabled=bool(overdue) or bool(plan_error)):
@@ -463,16 +480,10 @@ elif page=='Empréstimos':
                 while conn.execute('SELECT id FROM loans WHERE id=%s',(code,)).fetchone(): code=secrets.randbelow(900000)+100000
                 conn.execute('INSERT INTO loans VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)',(code,p['id'],c['id'],dec(principal),rate,method,freq,issued,mode,penalty,mora))
                 for i,d,a,b in plan: conn.execute('INSERT INTO installments(loan,number,due,capital,interest) VALUES (%s,%s,%s,%s,%s)',(code,i,d,a,b))
-            st.session_state['contract_selected']=code
+            st.session_state['loan_reset_pending']=True
             st.session_state['contract_saved']=code
             st.session_state['plan_revision']=st.session_state.get('plan_revision',0)+1
             st.rerun()
-    if st.session_state.get('contract_saved'):
-        saved=st.session_state['contract_saved']
-        st.success(f"Contrato {saved} criado com sucesso! Consulte também no menu Consultar contratos.")
-        found=query('SELECT * FROM loans WHERE id=%s',(saved,))
-        if found: emit_documents(found[0])
-        else: st.session_state.pop('contract_saved',None)
 elif page=='Consultar contratos':
     st.title('Consultar contratos')
     st.caption('Localize contratos cadastrados e consulte parcelas e documentos.')
