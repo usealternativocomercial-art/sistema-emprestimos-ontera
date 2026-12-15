@@ -240,27 +240,32 @@ def signature_panel(l,p,c,items):
         return
     st.download_button('CONFERIR PDF COMBINADO',pdf,f'ontera_{lid}.pdf',mime='application/pdf',key=f'combined_{lid}')
     with st.form(f'sign_form_{lid}'):
-        signers=[]; contacts=[]; valid=True
+        signers=[]; valid=True; names=[]
         for i,(role,person) in enumerate([('CLIENTE',p),('CREDOR / REPRESENTANTE',c),('TESTEMUNHA 1',{}),('TESTEMUNHA 2',{})]):
             st.markdown('**'+role+'**')
-            name=st.text_input('NOME',value=person.get('name') or '',key=f'sn_{lid}_{i}').strip()
-            channel=st.radio('ENVIO',['E-mail','WhatsApp','SMS','Link por e-mail'],horizontal=True,key=f'sc_{lid}_{i}')
-            email=st.text_input('E-MAIL',value=person.get('email') or '',key=f'se_{lid}_{i}').strip()
-            phone=st.text_input('TELEFONE COM DDD',value=person.get('phone') or '',key=f'sp_{lid}_{i}').strip()
+            name=st.text_input('NOME COMPLETO',value=person.get('name') or '',key=f'sn_{lid}_{i}').strip().upper()
             s={'action':'SIGN' if i<2 else 'SIGN_AS_A_WITNESS'}
-            if channel in ('E-mail','Link por e-mail'):
-                valid=valid and bool(re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email)); s['email']=email; contacts.append(email.lower())
-                if channel=='Link por e-mail': s.update(name=name,delivery_method='DELIVERY_METHOD_LINK')
+            if i==0:
+                channel=st.radio('ENVIO',['E-mail','WhatsApp','SMS','Link de assinatura'],horizontal=True,key=f'sc2_{lid}_{i}')
+                email=st.text_input('E-MAIL (PARA ENVIO POR E-MAIL)',value=person.get('email') or '',key=f'se_{lid}_{i}').strip()
+                phone=st.text_input('TELEFONE COM DDD (PARA SMS OU WHATSAPP)',value=person.get('phone') or '',key=f'sp_{lid}_{i}').strip()
+                if channel=='E-mail':
+                    valid=valid and bool(re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email)); s['email']=email
+                elif channel=='Link de assinatura':
+                    s['name']=name
+                else:
+                    digits=re.sub(r'\D','',phone)
+                    if len(digits) in (10,11): digits='55'+digits
+                    valid=valid and len(digits) in (12,13) and digits.startswith('55'); s.update(phone='+'+digits,delivery_method='DELIVERY_METHOD_WHATSAPP' if channel=='WhatsApp' else 'DELIVERY_METHOD_SMS')
             else:
-                digits=re.sub(r'\D','',phone)
-                if len(digits) in (10,11): digits='55'+digits
-                valid=valid and len(digits) in (12,13) and digits.startswith('55'); s.update(phone='+'+digits,delivery_method='DELIVERY_METHOD_WHATSAPP' if channel=='WhatsApp' else 'DELIVERY_METHOD_SMS'); contacts.append(digits)
-            valid=valid and bool(name); signers.append(s)
+                st.caption('LINK INDIVIDUAL DE ASSINATURA — SEM ENVIO AUTOMÁTICO')
+                s['name']=name
+            valid=valid and bool(name); names.append(' '.join(name.split()).casefold()); signers.append(s)
         confirmed=st.checkbox('CONFIRMO OS QUATRO DESTINATÁRIOS, O PDF E QUE NÃO EXISTE SOLICITAÇÃO OU TÍTULO DUPLICADO.')
         submit=st.form_submit_button('SOLICITAR ASSINATURA')
     if not submit: return
-    if not confirmed or not valid or len(set(contacts))!=4:
-        st.error('Confirme o envio e informe quatro contatos válidos e distintos.'); return
+    if not confirmed or not valid or len(set(names))!=4:
+        st.error('Confirme o envio, informe quatro nomes distintos e o contato do cliente quando exigido pelo canal.'); return
     with db() as conn:
         reserved=conn.execute("INSERT INTO signature_requests(loan,state) VALUES(%s,'ENVIANDO') ON CONFLICT DO NOTHING RETURNING loan",(lid,)).fetchone()
     if not reserved: st.warning('Solicitação já registrada.'); return
@@ -273,7 +278,7 @@ def signature_panel(l,p,c,items):
     except Exception:
         query("UPDATE signature_requests SET state='CONFERIR NO AUTENTIQUE' WHERE loan=%s",(lid,))
         st.error('Envio não confirmado. Confira o painel Autentique antes de qualquer nova tentativa.'); return
-    st.success('Solicitação registrada no Autentique.'); st.rerun()
+    st.success('Solicitação registrada no Autentique. Consulte os links no menu ASSINATURAS.'); st.rerun()
 
 def signatures_page():
     import json
@@ -297,7 +302,11 @@ def signatures_page():
             for s in details.get('signatures',[]):
                 st.write(s.get('name') or s.get('email') or 'SIGNATÁRIO', '—', 'ASSINADO' if s.get('signed') else 'RECUSADO' if s.get('rejected') else 'PENDENTE / NÃO CONSULTADO')
                 link=(s.get('link') or {}).get('short_link')
-                if link: st.code(link,language=None)
+                if link:
+                    st.code(link,language=None)
+                    if link.startswith('https://'): st.link_button('ABRIR LINK DE ASSINATURA',link)
+                elif not s.get('signed') and not s.get('rejected'):
+                    st.caption('LINK NÃO DISPONÍVEL. ATUALIZE A SITUAÇÃO OU CONSULTE O PAINEL AUTENTIQUE.')
             if entry['state']=='ASSINADO' and (details.get('files') or {}).get('signed'):
                 st.link_button('ABRIR PDF ASSINADO',details['files']['signed'])
             st.link_button('PAINEL AUTENTIQUE','https://painel.autentique.com.br/')
@@ -317,7 +326,7 @@ def emit_documents(l):
     if l['notes']=='Por parcela': st.info('CONTRATO ANTERIOR: MANTIDO O MODELO ORIGINAL DE NOTAS POR PARCELA.')
     st.download_button('Emitir Nota Promissória',notes(l,p,c,items,l['notes']=='Única'),f"promissorias_{l['id']}.pdf",mime='application/pdf',key=f"nota_{l['id']}")
     signature_panel(l,p,c,items)
-st.sidebar.title('Sistema • V3.5.1 WEB')
+st.sidebar.title('Sistema • V3.5.2 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas']
 icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎']
