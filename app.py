@@ -205,11 +205,19 @@ def autentique_request(payload, pdf=None):
     return result['data']
 
 def combined_pdf(l,p,c,items):
-    from pypdf import PdfWriter
-    writer=PdfWriter()
-    for content in (contract(l,p,c,items),notes(l,p,c,items,l['notes']=='Única')):
-        writer.append(BytesIO(content))
-    out=BytesIO(); writer.write(out); writer.close(); return out.getvalue()
+    from pypdf import PdfReader, PdfWriter
+    sources = [BytesIO(contract(l,p,c,items)), BytesIO(notes(l,p,c,items,l['notes']=='Única'))]
+    writer = PdfWriter()
+    readers = [PdfReader(source) for source in sources]
+    for reader in readers:
+        for page in reader.pages:
+            writer.add_page(page)
+    out = BytesIO()
+    writer.write(out)
+    result = out.getvalue()
+    if len(PdfReader(BytesIO(result)).pages) != sum(len(r.pages) for r in readers):
+        raise ValueError('Quantidade de páginas divergente.')
+    return result
 
 def signature_panel(l,p,c,items):
     import re, json
@@ -224,7 +232,12 @@ def signature_panel(l,p,c,items):
     if l['notes']!='Única' or not items:
         st.warning('Envio combinado disponível somente para contratos com promissória única.'); return
     try: pdf=combined_pdf(l,p,c,items)
-    except Exception: st.error('Não foi possível preparar o PDF combinado.'); return
+    except Exception as exc:
+        import logging
+        logging.exception('Falha ao preparar PDF combinado')
+        st.error('NÃO FOI POSSÍVEL PREPARAR O PDF COMBINADO: '+type(exc).__name__)
+        st.caption('Consulte os logs administrativos do Streamlit para o detalhe técnico.')
+        return
     st.download_button('CONFERIR PDF COMBINADO',pdf,f'ontera_{lid}.pdf',mime='application/pdf',key=f'combined_{lid}')
     with st.form(f'sign_form_{lid}'):
         signers=[]; contacts=[]; valid=True
@@ -304,7 +317,7 @@ def emit_documents(l):
     if l['notes']=='Por parcela': st.info('CONTRATO ANTERIOR: MANTIDO O MODELO ORIGINAL DE NOTAS POR PARCELA.')
     st.download_button('Emitir Nota Promissória',notes(l,p,c,items,l['notes']=='Única'),f"promissorias_{l['id']}.pdf",mime='application/pdf',key=f"nota_{l['id']}")
     signature_panel(l,p,c,items)
-st.sidebar.title('Sistema • V3.5 WEB')
+st.sidebar.title('Sistema • V3.5.1 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas']
 icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎']
