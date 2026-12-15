@@ -144,7 +144,19 @@ def replace_xml(raw,mapping):
                     pos=stop
                 if old in new: break
     return etree.tostring(root,encoding='UTF-8',xml_declaration=True,standalone=True)
-def contract(l,p,c,items):
+class SignatureSpace(Spacer):
+    def __init__(self, height, role, positions):
+        super().__init__(1,height)
+        self.role=role
+        self.positions=positions
+    def drawOn(self, canvas, x, y, _sW=0):
+        if self.positions is not None:
+            px,py=canvas.absolutePosition(x+8,y+self.height-5)
+            w,h=canvas._pagesize
+            self.positions.append((self.role, {'x':f'{100*px/w:.3f}', 'y':f'{100*(h-py)/h:.3f}', 'z':canvas.getPageNumber(), 'element':'SIGNATURE'}))
+        super().drawOn(canvas,x,y,_sW)
+
+def contract(l,p,c,items,positions=None):
     total=sum(x['capital']+x['interest'] for x in items); vals=[x['capital']+x['interest'] for x in items]; d=l['issued']; months='janeiro fevereiro março abril maio junho julho agosto setembro outubro novembro dezembro'.split()
     m={'[CODIGO 6 DIG ALEATORIO]':str(l['id']),'[NOME COMPLETO DO DEVEDOR]':p['name'],'[ENDEREÇO COMPLETO DO DEVEDOR]':p['address'],'[CPF DO DEVEDOR]':p['tax'],'[RG DO DEVEDOR]':p['rg'],'[VALOR TOTAL DA DIVIDA]':money(total),'[VALOR TOTAL DA DIVIDA POR EXTENSO]':ext(total),'[NUMERO DE PARCELAS CONFORME O CONTRATO CADASTRADO':str(len(items)),'[VALOR DA PARCELA, E COM VALOR POR EXTENSO]':money(vals[0])+' ('+ext(vals[0])+')' if len(set(vals))==1 else 'variável, conforme cronograma anexo','[DATA DE VENCIMENTO DAS PARCELAS ]':'conforme cronograma anexo','[DIA]':str(d.day),'[MÊS]':'de '+months[d.month-1]+' de','[ANO]':str(d.year),'ONTERA AGROPECUARIA HOLDING LTDA':c['name'],'pessoa jurídica de direito privado':c['qualification'],'AVENIDA PAULISTA, 726 - SALA 1202, BELA VISTA - SÃO PAULO/SP, CEP: 01.310-100':c['address'],'CNPJ/MF sob nº 52.404.676/0001-44':('CPF' if len(''.join(filter(str.isdigit,c['tax'])))==11 else 'CNPJ')+' sob nº '+c['tax']}
     m.update({'Geraldo Magela Ferreira':'GERALDO MAGELA FERREIRA','Elysna C Machado':'ELYSNA C MACHADO'})
@@ -166,22 +178,22 @@ def contract(l,p,c,items):
     title=ParagraphStyle('title',parent=body,fontName='Helvetica-Bold',fontSize=14,leading=18,alignment=1,spaceAfter=18)
     story.append(Paragraph(f'Contrato nº {l["id"]}',body))
     paragraphs=[line.strip() for p in doc.paragraphs for line in p.text.splitlines() if line.strip()]
-    i=0
+    i=0; signature_index=0
     while i<len(paragraphs):
         line=paragraphs[i]
         if line.startswith('____'):
-            block=[Spacer(1,64),Table([['']],colWidths=[430],rowHeights=[1],hAlign='LEFT',style=TableStyle([('LINEBELOW',(0,0),(-1,-1),0.8,colors.black)]))]
+            block=[SignatureSpace(90,signature_index,positions),Table([['']],colWidths=[430],rowHeights=[1],hAlign='LEFT',style=TableStyle([('LINEBELOW',(0,0),(-1,-1),0.8,colors.black)]))]
             i+=1
             while i<len(paragraphs) and not paragraphs[i].startswith('____'):
                 block.append(Paragraph(escape(paragraphs[i]),body)); i+=1
-            story.append(KeepTogether(block))
+            story.append(KeepTogether(block)); signature_index+=1
         else:
             story.append(Paragraph(escape(line),title if 'INSTRUMENTO PARTICULAR' in line else body)); i+=1
     def footer(canvas,doc):
         canvas.setFont('Helvetica',9); canvas.drawCentredString(A4[0]/2,25,f'Página {doc.page}')
     SimpleDocTemplate(out,pagesize=A4,rightMargin=45,leftMargin=45,topMargin=45,bottomMargin=45).build(story,onFirstPage=footer,onLaterPages=footer)
     return out.getvalue()
-def notes(l,p,c,items,unique):
+def notes(l,p,c,items,unique,positions=None):
     out=BytesIO(); story=[]; groups=[items] if unique else [[x] for x in items]
     body=ParagraphStyle('note',fontName='Helvetica',fontSize=11,leading=16,spaceAfter=9)
     heading=ParagraphStyle('heading',parent=body,fontName='Helvetica-Bold',fontSize=17,leading=22,alignment=1)
@@ -189,7 +201,7 @@ def notes(l,p,c,items,unique):
     for j,g in enumerate(groups):
         if j: story.append(PageBreak())
         v=sum(x['capital']+x['interest'] for x in g); due=min(x['due'] for x in g)
-        content=[Paragraph('NOTA PROMISSÓRIA',heading),Spacer(1,10),Table([[para(f'Nº {l["id"]}/{j+1:03d}'),para(f'Vencimento: {due:%d/%m/%Y}'),para(f'R$ {money(v)}')]],colWidths=[130,190,175],style=TableStyle([('GRID',(0,0),(-1,-1),0.7,colors.black),('VALIGN',(0,0),(-1,-1),'MIDDLE'),('TOPPADDING',(0,0),(-1,-1),8)])),Spacer(1,16),para(f'No dia {due:%d/%m/%Y}, pagarei por esta única via de NOTA PROMISSÓRIA a {c["name"]}, CPF/CNPJ {c["tax"]}, ou à sua ordem, a quantia de R$ {money(v)} ({ext(v)}), em moeda corrente nacional.'),para(f'Praça de pagamento: {c["city"]}'),para(f'Emitente: {p["name"]}'),para(f'CPF/CNPJ: {p["tax"]}'),para(f'Endereço: {p["address"]}'),para(f'Local e data de emissão: {p["city"]}, {l["issued"]:%d/%m/%Y}'),KeepTogether([Spacer(1,85),Table([['']],colWidths=[430],rowHeights=[1],hAlign='LEFT',style=TableStyle([('LINEBELOW',(0,0),(-1,-1),0.8,colors.black)])),para('Assinatura do emitente')])]
+        content=[Paragraph('NOTA PROMISSÓRIA',heading),Spacer(1,10),Table([[para(f'Nº {l["id"]}/{j+1:03d}'),para(f'Vencimento: {due:%d/%m/%Y}'),para(f'R$ {money(v)}')]],colWidths=[130,190,175],style=TableStyle([('GRID',(0,0),(-1,-1),0.7,colors.black),('VALIGN',(0,0),(-1,-1),'MIDDLE'),('TOPPADDING',(0,0),(-1,-1),8)])),Spacer(1,16),para(f'No dia {due:%d/%m/%Y}, pagarei por esta única via de NOTA PROMISSÓRIA a {c["name"]}, CPF/CNPJ {c["tax"]}, ou à sua ordem, a quantia de R$ {money(v)} ({ext(v)}), em moeda corrente nacional.'),para(f'Praça de pagamento: {c["city"]}'),para(f'Emitente: {p["name"]}'),para(f'CPF/CNPJ: {p["tax"]}'),para(f'Endereço: {p["address"]}'),para(f'Local e data de emissão: {p["city"]}, {l["issued"]:%d/%m/%Y}'),KeepTogether([SignatureSpace(90,0,positions),Table([['']],colWidths=[430],rowHeights=[1],hAlign='LEFT',style=TableStyle([('LINEBELOW',(0,0),(-1,-1),0.8,colors.black)])),para('Assinatura do emitente')])]
         story.extend(content)
     SimpleDocTemplate(out,pagesize=A4,leftMargin=50,rightMargin=50,topMargin=55,bottomMargin=45).build(story)
     return out.getvalue()
@@ -207,7 +219,8 @@ def autentique_request(payload, pdf=None):
 
 def combined_pdf(l,p,c,items):
     from pypdf import PdfReader, PdfWriter
-    sources = [BytesIO(contract(l,p,c,items)), BytesIO(notes(l,p,c,items,l['notes']=='Única'))]
+    contract_positions=[]; note_positions=[]
+    sources = [BytesIO(contract(l,p,c,items,contract_positions)), BytesIO(notes(l,p,c,items,l['notes']=='Única',note_positions))]
     writer = PdfWriter()
     readers = [PdfReader(source) for source in sources]
     for reader in readers:
@@ -218,7 +231,14 @@ def combined_pdf(l,p,c,items):
     result = out.getvalue()
     if len(PdfReader(BytesIO(result)).pages) != sum(len(r.pages) for r in readers):
         raise ValueError('Quantidade de páginas divergente.')
-    return result
+    if [role for role,_ in contract_positions] != [0,1,2,3] or [role for role,_ in note_positions] != [0]:
+        raise ValueError('Campos de assinatura inesperados no modelo.')
+    positions=[[] for _ in range(4)]
+    for role,pos in contract_positions:
+        positions[role].append(pos)
+    for role,pos in note_positions:
+        positions[role].append(dict(pos,z=pos['z']+len(readers[0].pages)))
+    return result,positions
 
 def signature_panel(l,p,c,items):
     import re, json
@@ -232,7 +252,7 @@ def signature_panel(l,p,c,items):
         st.info('Configure AUTENTIQUE_API_TOKEN nos Secrets para habilitar o envio.'); return
     if l['notes']!='Única' or not items:
         st.warning('Envio combinado disponível somente para contratos com promissória única.'); return
-    try: pdf=combined_pdf(l,p,c,items)
+    try: pdf,positions=combined_pdf(l,p,c,items)
     except Exception as exc:
         import logging
         logging.exception('Falha ao preparar PDF combinado')
@@ -240,12 +260,13 @@ def signature_panel(l,p,c,items):
         st.caption('Consulte os logs administrativos do Streamlit para o detalhe técnico.')
         return
     st.download_button('CONFERIR PDF COMBINADO',pdf,f'ontera_{lid}.pdf',mime='application/pdf',key=f'combined_{lid}')
+    st.caption('POSICIONAMENTO AUTOMÁTICO: 4 ASSINATURAS NO TERMO E 1 NA PROMISSÓRIA.')
     with st.form(f'sign_form_{lid}'):
         signers=[]; valid=True; names=[]
         for i,(role,person) in enumerate([('CLIENTE',p),('CREDOR / REPRESENTANTE',c),('TESTEMUNHA 1',{'name':'GERALDO MAGELA FERREIRA'}),('TESTEMUNHA 2',{'name':'ELYSNA C MACHADO'})]):
             st.markdown('**'+role+'**')
             name=st.text_input('NOME COMPLETO',value=person.get('name') or '',key=f'sn_{lid}_{i}',disabled=i>=2).strip().upper()
-            s={'action':'SIGN' if i<2 else 'SIGN_AS_A_WITNESS'}
+            s={'action':'SIGN' if i<2 else 'SIGN_AS_A_WITNESS','positions':positions[i]}
             if i==0:
                 s['security_verifications']=[{'type':'MANUAL'}]
                 st.info('VALIDAÇÃO DE IDENTIDADE OBRIGATÓRIA: DOCUMENTO COM FOTO E SELFIE, COM APROVAÇÃO MANUAL NO AUTENTIQUE.')
@@ -329,7 +350,7 @@ def emit_documents(l):
     if l['notes']=='Por parcela': st.info('CONTRATO ANTERIOR: MANTIDO O MODELO ORIGINAL DE NOTAS POR PARCELA.')
     st.download_button('Emitir Nota Promissória',notes(l,p,c,items,l['notes']=='Única'),f"promissorias_{l['id']}.pdf",mime='application/pdf',key=f"nota_{l['id']}")
     signature_panel(l,p,c,items)
-st.sidebar.title('Sistema • V3.5.4 WEB')
+st.sidebar.title('Sistema • V3.5.5 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas']
 icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎']
