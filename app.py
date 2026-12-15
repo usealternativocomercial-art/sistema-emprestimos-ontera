@@ -486,6 +486,7 @@ elif page=='Empréstimos':
             st.rerun()
 elif page=='Consultar contratos':
     st.title('Consultar contratos')
+    if st.session_state.pop('deleted_contract_notice',False): st.success('CONTRATO EXCLUÍDO DEFINITIVAMENTE DO ONTERA.')
     st.caption('Localize contratos cadastrados e consulte parcelas e documentos.')
     term=st.text_input('CPF do cliente',placeholder='000.000.000-00').strip()
     digits=''.join(filter(str.isdigit,term))
@@ -502,16 +503,25 @@ elif page=='Consultar contratos':
             for col,label,val in zip(cols,['Valor contratado','Recebido','Saldo a receber'],[sum(x['capital']+x['interest'] for x in data),sum(x['pago'] for x in data),sum(x['saldo'] for x in data)]): col.metric(label,'R$ '+money(val))
             st.dataframe(pd.DataFrame([{'Parcela':x['number'],'Vencimento':x['due'].strftime('%d/%m/%Y'),'Valor':'R$ '+money(x['capital']+x['interest']),'Saldo':'R$ '+money(x['saldo']),'Situação':status(x)} for x in data]),hide_index=True)
             emit_documents(l)
-            st.warning('A EXCLUSÃO REMOVE DEFINITIVAMENTE O CONTRATO, PARCELAS, PAGAMENTOS E ESTORNOS. NÃO CANCELA DOCUMENTOS JÁ ASSINADOS.')
+            st.warning('A EXCLUSÃO REMOVE DEFINITIVAMENTE OS REGISTROS LOCAIS DO CONTRATO, INCLUSIVE PAGAMENTOS, ESTORNOS E ASSINATURAS. NÃO CANCELA DOCUMENTOS NO AUTENTIQUE. PRESERVE OS REGISTROS DE GUARDA OBRIGATÓRIA.')
             if st.checkbox('CONFIRMO A EXCLUSÃO DEFINITIVA',key=f'confirm_loan_{selected}'):
-                if st.button('EXCLUIR CONTRATO',key=f'delete_loan_{selected}',disabled=bool(query('SELECT loan FROM signature_requests WHERE loan=%s',(selected,)))):
-                    with db() as conn:
-                        conn.execute('SELECT id FROM loans WHERE id=%s FOR UPDATE',(selected,))
-                        conn.execute('SELECT id FROM installments WHERE loan=%s ORDER BY id FOR UPDATE',(selected,))
-                        conn.execute('DELETE FROM payments WHERE installment IN (SELECT id FROM installments WHERE loan=%s)',(selected,))
-                        conn.execute('DELETE FROM installments WHERE loan=%s',(selected,))
-                        conn.execute('DELETE FROM loans WHERE id=%s',(selected,))
+                if st.button('EXCLUIR CONTRATO',key=f'delete_loan_{selected}'):
+                    try:
+                        with st.spinner('⌛ EXCLUINDO CONTRATO...'):
+                            with db() as conn:
+                                conn.execute('SELECT id FROM loans WHERE id=%s FOR UPDATE',(selected,))
+                                sig=conn.execute('SELECT state FROM signature_requests WHERE loan=%s FOR UPDATE',(selected,)).fetchone()
+                                if sig and sig['state']=='ENVIANDO':
+                                    st.warning('AGUARDE A CONCLUSÃO DO ENVIO AO AUTENTIQUE ANTES DE EXCLUIR.'); st.stop()
+                                conn.execute('SELECT id FROM installments WHERE loan=%s ORDER BY id FOR UPDATE',(selected,))
+                                conn.execute('DELETE FROM signature_requests WHERE loan=%s',(selected,))
+                                conn.execute('DELETE FROM payments WHERE installment IN (SELECT id FROM installments WHERE loan=%s)',(selected,))
+                                conn.execute('DELETE FROM installments WHERE loan=%s',(selected,))
+                                conn.execute('DELETE FROM loans WHERE id=%s',(selected,))
+                    except Exception:
+                        st.error('NÃO FOI POSSÍVEL EXCLUIR O CONTRATO. A OPERAÇÃO NÃO FOI CONFIRMADA.'); st.stop()
                     if st.session_state.get('contract_saved')==selected: st.session_state.pop('contract_saved',None)
+                    st.session_state['deleted_contract_notice']=True
                     st.rerun()
     if not ls: st.info('Nenhum contrato encontrado para este CPF.')
 elif page=='Assinaturas':
