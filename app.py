@@ -126,6 +126,21 @@ def upper_frame(df):
 VIEW='''SELECT i.*, p.name AS cliente, c.name AS credor, COALESCE(s.paid,0) AS pago, COALESCE(s.charges,0) AS encargos, COALESCE(s.discount,0) AS desconto, i.capital+i.interest-COALESCE(s.paid,0)+COALESCE(s.charges,0)-COALESCE(s.discount,0) AS saldo FROM installments i JOIN loans l ON l.id=i.loan JOIN people p ON p.id=l.client JOIN people c ON c.id=l.creditor LEFT JOIN (SELECT installment,SUM(amount) paid,SUM(charges) charges,SUM(discount) discount FROM payments WHERE NOT reversed GROUP BY installment) s ON s.installment=i.id'''
 def rows(): return query(VIEW+' ORDER BY i.due,i.id')
 def status(r): return 'Pago' if r['saldo']==0 else 'Vencido' if r['due']<today_br() else 'Parcial' if r['pago'] else 'Em aberto'
+def filtrar_parcelas_relatorio(data, situacao, hoje):
+    # A parcela somente está vencida quando ainda possui saldo e a data passou.
+    # Vencimentos de hoje permanecem em "A vencer"; a baixa parcial mantém o saldo.
+    if situacao == 'Vencidas':
+        return [x for x in data if x['saldo'] > 0 and x['due'] < hoje]
+    if situacao == 'A vencer':
+        return [x for x in data if x['saldo'] > 0 and x['due'] >= hoje]
+    return list(data)
+
+def listar_todas_parcelas():
+    # Executado como callback antes da próxima execução dos widgets.
+    # A situação escolhida é mantida; apenas os filtros por devedor são limpos.
+    st.session_state['rel_devedor_cpf'] = ''
+    st.session_state['rel_devedor_nome'] = ''
+
 def excel(data):
     b=BytesIO(); pd.DataFrame(data).map(lambda v: ('\''+v) if isinstance(v,str) and v.startswith(('=','+','-','@')) else v).to_excel(b,index=False); return b.getvalue()
 def replace_xml(raw,mapping):
@@ -350,7 +365,7 @@ def emit_documents(l):
     if l['notes']=='Por parcela': st.info('CONTRATO ANTERIOR: MANTIDO O MODELO ORIGINAL DE NOTAS POR PARCELA.')
     st.download_button('Emitir Nota Promissória',notes(l,p,c,items,l['notes']=='Única'),f"promissorias_{l['id']}.pdf",mime='application/pdf',key=f"nota_{l['id']}")
     signature_panel(l,p,c,items)
-st.sidebar.title('Sistema • V3.5.5 WEB')
+st.sidebar.title('Sistema • V3.5.6 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas']
 icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎']
@@ -627,8 +642,12 @@ else:
     loans=query("SELECT l.*,p.name AS cliente,p.tax AS cpf,p.phone AS telefone FROM loans l JOIN people p ON p.id=l.client ORDER BY l.issued DESC")
     if report not in ('Lucro','Clientes inadimplentes'):
         a,b=st.columns(2)
-        cpf=a.text_input('CPF/CNPJ DO DEVEDOR').strip()
-        nome=b.text_input('NOME DO DEVEDOR').strip().casefold()
+        cpf=a.text_input('CPF/CNPJ DO DEVEDOR',key='rel_devedor_cpf').strip()
+        nome=b.text_input('NOME DO DEVEDOR',key='rel_devedor_nome').strip().casefold()
+        if report=='Parcelas':
+            situacao_parcelas=st.radio('SITUAÇÃO DAS PARCELAS',['Todas','Vencidas','A vencer'],horizontal=True,key='rel_parcelas_situacao')
+            st.button('LISTAR TODAS AS PARCELAS',key='rel_parcelas_todas',on_click=listar_todas_parcelas,
+                      help='Limpa CPF e nome e lista parcelas de todos os clientes na situação selecionada.')
         digits=''.join(ch for ch in cpf if ch.isdigit())
         if cpf and not digits:
             st.warning('INFORME UM CPF/CNPJ VÁLIDO.'); st.stop()
@@ -668,7 +687,14 @@ else:
             out=list(grouped.values())
             a,b=st.columns(2); a.metric('Resultado bruto projetado','R$ '+money(sum(x['Resultado bruto projetado (R$)'] for x in out))); b.metric('Caixa menos capital','R$ '+money(sum(x['Caixa menos capital (R$)'] for x in out)))
         else: st.metric('Contratos',len(out))
-    elif report=='Parcelas': out=[{'Contrato':x['loan'],'Cliente':x['cliente'],'CPF/CNPJ':by_id[x['loan']]['cpf'],'Parcela':x['number'],'Vencimento':x['due'].strftime('%d/%m/%Y'),'Saldo (R$)':x['saldo'],'Situação':status(x)} for x in data]
+    elif report=='Parcelas':
+        hoje=today_br()
+        selecionadas=filtrar_parcelas_relatorio(data,situacao_parcelas,hoje)
+        selecionadas.sort(key=lambda x:(x['due'],x['loan'],x['number']))
+        a,b=st.columns(2)
+        a.metric('Quantidade de parcelas',len(selecionadas))
+        b.metric('Saldo em aberto das parcelas','R$ '+money(sum(x['saldo'] for x in selecionadas if x['saldo']>0)))
+        out=[{'Contrato':x['loan'],'Cliente':x['cliente'],'CPF/CNPJ':by_id[x['loan']]['cpf'],'Parcela':x['number'],'Vencimento':x['due'].strftime('%d/%m/%Y'),'Saldo (R$)':x['saldo'],'Situação':status(x)} for x in selecionadas]
     else:
         out=[{'Contrato':x['loan'],'Cliente':by_id[x['loan']]['cliente'],'CPF/CNPJ':by_id[x['loan']]['cpf'],'Data':x['paid'].strftime('%d/%m/%Y'),'Valor (R$)':x['amount'],'Encargos (R$)':x['charges'],'Desconto (R$)':x['discount'],'Estornado':'Sim' if x['reversed'] else 'Não'} for x in query('SELECT p.*,i.loan FROM payments p JOIN installments i ON i.id=p.installment ORDER BY p.paid DESC') if x['loan'] in ids]
     if out:
