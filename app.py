@@ -126,18 +126,27 @@ def upper_frame(df):
 VIEW='''SELECT i.*, p.name AS cliente, c.name AS credor, COALESCE(s.paid,0) AS pago, COALESCE(s.charges,0) AS encargos, COALESCE(s.discount,0) AS desconto, i.capital+i.interest-COALESCE(s.paid,0)+COALESCE(s.charges,0)-COALESCE(s.discount,0) AS saldo FROM installments i JOIN loans l ON l.id=i.loan JOIN people p ON p.id=l.client JOIN people c ON c.id=l.creditor LEFT JOIN (SELECT installment,SUM(amount) paid,SUM(charges) charges,SUM(discount) discount FROM payments WHERE NOT reversed GROUP BY installment) s ON s.installment=i.id'''
 def rows(): return query(VIEW+' ORDER BY i.due,i.id')
 def status(r): return 'Pago' if r['saldo']==0 else 'Vencido' if r['due']<today_br() else 'Parcial' if r['pago'] else 'Em aberto'
-def filtrar_parcelas_relatorio(data, situacao, hoje):
+def filtrar_parcelas_relatorio(data, situacao, hoje, inicio=None, fim=None):
+    # Período opcional e inclusivo, referente ao vencimento (não ao pagamento).
+    # Uma única data preenchida limita apenas um lado do intervalo.
+    if inicio is not None and fim is not None and inicio > fim:
+        raise ValueError('A DATA INICIAL NÃO PODE SER POSTERIOR À DATA FINAL.')
+    selecionadas = [
+        x for x in data
+        if (inicio is None or x['due'] >= inicio)
+        and (fim is None or x['due'] <= fim)
+    ]
     # A parcela somente está vencida quando ainda possui saldo e a data passou.
     # Vencimentos de hoje permanecem em "A vencer"; a baixa parcial mantém o saldo.
     if situacao == 'Vencidas':
-        return [x for x in data if x['saldo'] > 0 and x['due'] < hoje]
+        return [x for x in selecionadas if x['saldo'] > 0 and x['due'] < hoje]
     if situacao == 'A vencer':
-        return [x for x in data if x['saldo'] > 0 and x['due'] >= hoje]
-    return list(data)
+        return [x for x in selecionadas if x['saldo'] > 0 and x['due'] >= hoje]
+    return selecionadas
 
 def listar_todas_parcelas():
     # Executado como callback antes da próxima execução dos widgets.
-    # A situação escolhida é mantida; apenas os filtros por devedor são limpos.
+    # A situação e o período escolhidos são mantidos; apenas o devedor é limpo.
     st.session_state['rel_devedor_cpf'] = ''
     st.session_state['rel_devedor_nome'] = ''
 
@@ -365,7 +374,7 @@ def emit_documents(l):
     if l['notes']=='Por parcela': st.info('CONTRATO ANTERIOR: MANTIDO O MODELO ORIGINAL DE NOTAS POR PARCELA.')
     st.download_button('Emitir Nota Promissória',notes(l,p,c,items,l['notes']=='Única'),f"promissorias_{l['id']}.pdf",mime='application/pdf',key=f"nota_{l['id']}")
     signature_panel(l,p,c,items)
-st.sidebar.title('Sistema • V3.5.6 WEB')
+st.sidebar.title('Sistema • V3.5.7 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas']
 icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎']
@@ -646,8 +655,15 @@ else:
         nome=b.text_input('NOME DO DEVEDOR',key='rel_devedor_nome').strip().casefold()
         if report=='Parcelas':
             situacao_parcelas=st.radio('SITUAÇÃO DAS PARCELAS',['Todas','Vencidas','A vencer'],horizontal=True,key='rel_parcelas_situacao')
+            inicio_col,fim_col=st.columns(2)
+            inicio_parcelas=inicio_col.date_input('DATA INICIAL DE VENCIMENTO',value=None,format='DD/MM/YYYY',key='rel_parcelas_inicio')
+            fim_parcelas=fim_col.date_input('DATA FINAL DE VENCIMENTO',value=None,format='DD/MM/YYYY',key='rel_parcelas_fim')
+            st.caption('DATAS OPCIONAIS. DEIXE EM BRANCO PARA CONSULTAR TODOS OS VENCIMENTOS.')
             st.button('LISTAR TODAS AS PARCELAS',key='rel_parcelas_todas',on_click=listar_todas_parcelas,
-                      help='Limpa CPF e nome e lista parcelas de todos os clientes na situação selecionada.')
+                      help='Limpa CPF e nome e lista parcelas de todos os clientes, respeitando a situação e o período selecionados.')
+            if inicio_parcelas is not None and fim_parcelas is not None and inicio_parcelas > fim_parcelas:
+                st.error('A DATA INICIAL NÃO PODE SER POSTERIOR À DATA FINAL.')
+                st.stop()
         digits=''.join(ch for ch in cpf if ch.isdigit())
         if cpf and not digits:
             st.warning('INFORME UM CPF/CNPJ VÁLIDO.'); st.stop()
@@ -689,7 +705,7 @@ else:
         else: st.metric('Contratos',len(out))
     elif report=='Parcelas':
         hoje=today_br()
-        selecionadas=filtrar_parcelas_relatorio(data,situacao_parcelas,hoje)
+        selecionadas=filtrar_parcelas_relatorio(data,situacao_parcelas,hoje,inicio_parcelas,fim_parcelas)
         selecionadas.sort(key=lambda x:(x['due'],x['loan'],x['number']))
         a,b=st.columns(2)
         a.metric('Quantidade de parcelas',len(selecionadas))
