@@ -229,7 +229,7 @@ def notes(l,p,c,items,unique,positions=None):
         story.extend(content)
     SimpleDocTemplate(out,pagesize=A4,leftMargin=50,rightMargin=50,topMargin=55,bottomMargin=45).build(story)
     return out.getvalue()
-def autentique_request(payload, pdf=None):
+def autentique_request(payload, pdf=None, *, allow_partial=False):
     import requests, json
     headers={'Authorization':'Bearer '+str(config('AUTENTIQUE_API_TOKEN'))}
     url='https://api.autentique.com.br/v2/graphql'
@@ -238,8 +238,17 @@ def autentique_request(payload, pdf=None):
     else:
         r=requests.post(url,headers=headers,data={'operations':json.dumps(payload),'map':json.dumps({'file':['variables.file']})},files={'file':('contrato.pdf',pdf,'application/pdf')},timeout=60)
     r.raise_for_status(); result=r.json()
-    if result.get('errors') or not result.get('data'): raise ValueError('API recusou a operação; confira o painel Autentique.')
-    return result['data']
+    if not isinstance(result.get('data'),dict) or (result.get('errors') and not allow_partial): raise ValueError('API recusou a operação; confira o painel Autentique.')
+    data=result['data']
+    if result.get('errors'):
+        # Uma falha parcial pode anular campos de assinatura. Não sobrescrever
+        # o histórico dos documentos afetados, mas aproveitar os demais.
+        paths=[e.get('path') for e in result['errors'] if isinstance(e,dict)]
+        if len(paths)!=len(result['errors']) or any(not isinstance(path,list) or not path or not isinstance(path[0],str) for path in paths):
+            raise ValueError('Consulta Autentique incompleta.')
+        failed={path[0] for path in paths}
+        data={k:v for k,v in data.items() if k not in failed}
+    return data
 
 def combined_pdf(l,p,c,items):
     from pypdf import PdfReader, PdfWriter
@@ -322,42 +331,255 @@ def signature_panel(l,p,c,items):
         with st.spinner('ENVIANDO AO AUTENTIQUE...'):
             result=autentique_request({'query':mutation,'variables':{'document':{'name':f'ONTERA CONTRATO {lid}'},'signers':signers,'file':None}},pdf)['createDocument']
             if not result or not result.get('id'): raise ValueError('Sem protocolo')
+            result['_ontera']={'debtor_identity':{
+                'name':names[0],'email':signers[0].get('email'),'phone':signers[0].get('phone')
+            }}
             query("UPDATE signature_requests SET remote_id=%s,state='ENVIADO',details=%s WHERE loan=%s",(result['id'],Jsonb(result),lid))
     except Exception:
         query("UPDATE signature_requests SET state='CONFERIR NO AUTENTIQUE' WHERE loan=%s",(lid,))
         st.error('Envio não confirmado. Confira o painel Autentique antes de qualquer nova tentativa.'); return
     st.success('Solicitação registrada no Autentique. Consulte os links no menu ASSINATURAS.'); st.rerun()
 
+# As situações da assinatura individual e do documento inteiro são independentes.
+SIGNATURE_REFRESH_SECONDS = 180
+SIGNATURE_REFRESH_BATCH = 10
+SIGNATURE_QUERY_FIELDS = """
+    id name files { signed }
+    signatures {
+        public_id name email action { name } link { short_link }
+        user { id name email phone } user_data { name email phone }
+        positions { element x y z }
+        viewed { created_at } signed { created_at } rejected { created_at }
+        signed_unapproved { created_at } biometric_approved { created_at }
+        biometric_rejected { created_at }
+    }
+"""
+SIGNATURE_LABELS = {
+    'CONCLUIDA': 'CONCLUÍDA',
+    'VALIDACAO_PENDENTE': 'ASSINATURA REALIZADA — AGUARDANDO VALIDAÇÃO',
+    'VALIDACAO_RECUSADA': 'VALIDAÇÃO DE IDENTIDADE RECUSADA',
+    'RECUSADA': 'RECUSADA',
+    'PENDENTE': 'PENDENTE',
+    'NAO_CONSULTADA': 'NÃO CONSULTADA',
+    'NAO_IDENTIFICADA': 'SIGNATÁRIO NÃO IDENTIFICADO',
+}
+
+def event_timestamp(s, key):
+    value=s.get(key)
+    if not isinstance(value,dict) or not value.get('created_at'):
+        return None
+    try:
+        from datetime import timezone
+        stamp=datetime.fromisoformat(str(value['created_at']).replace('Z','+00:00'))
+        if stamp.tzinfo is None: stamp=stamp.replace(tzinfo=timezone.utc)
+        return stamp.timestamp()
+    except (ValueError,TypeError,OverflowError):
+        return None
+
+def individual_signature_state(s):
+    signed=event_timestamp(s,'signed')
+    unapproved=event_timestamp(s,'signed_unapproved')
+    approved=event_timestamp(s,'biometric_approved')
+    rejected_bio=event_timestamp(s,'biometric_rejected')
+    rejected=event_timestamp(s,'rejected')
+    # Se houver eventos de uma nova tentativa, prevalece o evento de assinatura/
+    # verificação mais recente. Uma aprovação isolada não prova assinatura.
+    positive=[t for t in (signed,approved,unapproved) if t is not None]
+    if rejected is not None and (not positive or rejected>=max(positive)):
+        return 'RECUSADA'
+    if rejected_bio is not None and (not positive or rejected_bio>=max(positive)):
+        return 'VALIDACAO_RECUSADA'
+    if unapproved is not None and (signed is None or unapproved>signed):
+        if approved is not None and approved>=unapproved:
+            return 'CONCLUIDA'
+        return 'VALIDACAO_PENDENTE'
+    if signed is not None:
+        return 'CONCLUIDA'
+    if all(key not in s for key in ('signed','signed_unapproved','rejected')):
+        return 'NAO_CONSULTADA'
+    return 'PENDENTE'
+
+def sig_norm_name(value):
+    import unicodedata
+    return ' '.join(''.join(c for c in unicodedata.normalize('NFKD',str(value or '')) if not unicodedata.combining(c)).casefold().split())
+
+def sig_norm_phone(value):
+    digits=''.join(c for c in str(value or '') if c.isdigit())
+    if len(digits) in (10,11): digits='55'+digits
+    return digits if len(digits) in (12,13) else ''
+
+def signature_fields(signature,field):
+    sources=[signature,signature.get('user') or {},signature.get('user_data') or {}]
+    normalize={'name':sig_norm_name,'email':lambda x:str(x or '').strip().casefold(),'phone':sig_norm_phone}[field]
+    return {v for item in sources if isinstance(item,dict) for v in [normalize(item.get(field))] if v}
+
+def identify_debtor_signature(signatures,entry,meta):
+    # Em contratos das versões com posições automáticas, somente o devedor
+    # assina o termo e a promissória: duas páginas distintas.
+    positioned=[]
+    for s in signatures:
+        pages={str(pos.get('z')) for pos in (s.get('positions') or [])
+               if isinstance(pos,dict) and str(pos.get('element') or '').upper()=='SIGNATURE' and pos.get('z') is not None}
+        if len(pages)>=2: positioned.append(s)
+    if len(positioned)==1: return positioned[0]
+    saved_id=meta.get('debtor_public_id')
+    if saved_id:
+        matching=[s for s in signatures if s.get('public_id')==saved_id]
+        if len(matching)==1: return matching[0]
+    other_names={sig_norm_name(x) for x in (entry.get('creditor_name'),'GERALDO MAGELA FERREIRA','ELYSNA C MACHADO') if x}
+    candidates=[s for s in signatures
+                if sig_norm_name(s.get('name')) not in other_names
+                and sig_norm_name((s.get('action') or {}).get('name')) not in ('sign_as_a_witness','testemunhar','testemunha')]
+    submitted=meta.get('debtor_identity') or {}
+    registered={'name':entry.get('debtor_name'),'email':entry.get('debtor_email'),'phone':entry.get('debtor_phone')}
+    for identity in (submitted,registered):
+        # Não usar ordem do retorno nem estado da assinatura para inferir papel.
+        contacts=[]
+        for field,value in [('email',str(identity.get('email') or '').strip().casefold()),('phone',sig_norm_phone(identity.get('phone')))]:
+            if value:
+                matches=[s for s in candidates if value in signature_fields(s,field)]
+                if len(matches)==1: contacts.append(matches[0])
+        if contacts:
+            if all(s is contacts[0] for s in contacts): return contacts[0]
+            return None
+        name=sig_norm_name(identity.get('name'))
+        if name:
+            matches=[s for s in candidates if name in signature_fields(s,'name')]
+            if len(matches)==1: return matches[0]
+    return None
+
+def signature_details(entry):
+    value=entry.get('details')
+    return value if isinstance(value,dict) else {}
+
+def document_signature_state(signatures):
+    states=[individual_signature_state(s) for s in signatures]
+    if any(state in ('RECUSADA','VALIDACAO_RECUSADA') for state in states): return 'RECUSADO'
+    # O estado global só fecha com todas as assinaturas informadas concluídas,
+    # e pelo menos os quatro signatários originalmente exigidos.
+    if len(states)>=4 and all(state=='CONCLUIDA' for state in states): return 'ASSINADO'
+    return 'PENDENTE'
+
+def sync_signature_entries(entries):
+    """Consulta documentos existentes, nunca cria ou reenvia uma solicitação."""
+    import json,time
+    from psycopg.types.json import Jsonb
+    if not entries: return 0,0
+    fields=' '.join(SIGNATURE_QUERY_FIELDS.split())
+    aliases={f'doc_{i}':entry for i,entry in enumerate(entries)}
+    q='query { '+' '.join(alias+': document(id:'+json.dumps(str(entry['remote_id']))+') { '+fields+' }' for alias,entry in aliases.items())+' }'
+    try:
+        result=autentique_request({'query':q},allow_partial=True)
+    except Exception:
+        return 0,len(entries)
+    ok=0
+    for alias,entry in aliases.items():
+        document=result.get(alias)
+        if not isinstance(document,dict) or str(document.get('id'))!=str(entry['remote_id']) or not isinstance(document.get('signatures'),list) or not document['signatures']:
+            continue
+        if not all(isinstance(s,dict) for s in document['signatures']): continue
+        try:
+            old=signature_details(entry)
+            meta=dict(old.get('_ontera') or {})
+            debtor=identify_debtor_signature(document['signatures'],entry,meta)
+            if debtor and debtor.get('public_id'): meta['debtor_public_id']=debtor['public_id']
+            elif debtor is None: meta.pop('debtor_public_id',None)
+            meta['last_checked']=time.time()
+            document=dict(document,_ontera=meta)
+            state=document_signature_state(document['signatures'])
+            saved=query('UPDATE signature_requests SET state=%s,details=%s WHERE loan=%s AND remote_id=%s RETURNING loan',
+                        (state,Jsonb(document),entry['loan'],entry['remote_id']))
+            if not saved: continue
+            entry['details']=document;entry['state']=state
+            ok+=1
+        except Exception:
+            continue
+    return ok,len(entries)-ok
+
+def signature_last_checked(entry):
+    try: return float((signature_details(entry).get('_ontera') or {}).get('last_checked') or 0)
+    except (ValueError,TypeError): return 0
+
+def signature_date_label(stamp):
+    if stamp is None: return ''
+    return datetime.fromtimestamp(stamp,ZoneInfo('America/Sao_Paulo')).strftime('%d/%m/%Y às %H:%M')
+
+@st.fragment(run_every=SIGNATURE_REFRESH_SECONDS)
 def signatures_page():
-    import json
+    import time
     st.title('ASSINATURAS')
-    entries=query('SELECT sr.*, p.name AS debtor_name FROM signature_requests sr LEFT JOIN loans l ON l.id=sr.loan LEFT JOIN people p ON p.id=l.client ORDER BY sr.created_at DESC')
+    entries=query('''SELECT sr.*, p.name AS debtor_name, p.email AS debtor_email,
+                    p.phone AS debtor_phone, c.name AS creditor_name
+                    FROM signature_requests sr LEFT JOIN loans l ON l.id=sr.loan
+                    LEFT JOIN people p ON p.id=l.client LEFT JOIN people c ON c.id=l.creditor
+                    ORDER BY sr.created_at DESC''')
     if not entries: st.info('Nenhuma solicitação registrada.'); return
+    token=bool(config('AUTENTIQUE_API_TOKEN'))
+    attempts=st.session_state.setdefault('ontera_signature_attempts',{})
+    now=time.time()
+    if token:
+        st.caption('ATUALIZAÇÃO AUTOMÁTICA AO ABRIR A ABA E A CADA 3 MINUTOS, EM LOTES DE ATÉ 10 CONTRATOS. OS DADOS SÃO CONFIRMADOS NO AUTENTIQUE.')
+        due=[entry for entry in entries if entry['remote_id']
+             and (entry['state']!='ASSINADO' or not signature_last_checked(entry))
+             and now-max(signature_last_checked(entry),attempts.get(str(entry['remote_id']),0))>=SIGNATURE_REFRESH_SECONDS]
+        due.sort(key=lambda e:max(signature_last_checked(e),attempts.get(str(e['remote_id']),0)))
+        if due:
+            batch=due[:SIGNATURE_REFRESH_BATCH]
+            for entry in batch: attempts[str(entry['remote_id'])]=now
+            with st.spinner('CONSULTANDO SITUAÇÃO DAS ASSINATURAS...'):
+                ok,failed=sync_signature_entries(batch)
+            if failed: st.warning(f'{failed} CONSULTA(S) NÃO CONFIRMADA(S). MANTIDAS AS ÚLTIMAS INFORMAÇÕES DISPONÍVEIS.')
+    else:
+        st.info('CONFIGURE O TOKEN AUTENTIQUE PARA ATUALIZAR AS ASSINATURAS.')
     for entry in entries:
-        lid=entry['loan']; remote=entry['remote_id']
-        with st.expander(f"CONTRATO {lid} — {(entry['debtor_name'] or 'CLIENTE NÃO LOCALIZADO').upper()} — {entry['state']}"):
+        lid=entry['loan'];remote=entry['remote_id']
+        details=signature_details(entry); meta=details.get('_ontera') or {}
+        signatures=details.get('signatures') or []
+        debtor=identify_debtor_signature(signatures,entry,meta)
+        debtor_state=individual_signature_state(debtor) if debtor is not None else ('NAO_IDENTIFICADA' if signatures else 'NAO_CONSULTADA')
+        title_status=SIGNATURE_LABELS[debtor_state]
+        with st.expander(f"CONTRATO {lid} — {(entry['debtor_name'] or 'CLIENTE NÃO LOCALIZADO').upper()} — CLIENTE: {title_status}"):
             st.write('PROTOCOLO:',remote or 'NÃO CONFIRMADO')
-            if not remote: st.warning('Confira o painel Autentique. Reenvio automático bloqueado.'); continue
-            if st.button('ATUALIZAR SITUAÇÃO',key=f'refresh_sig_{lid}'):
-                try:
-                    from psycopg.types.json import Jsonb
-                    q='query { document(id:'+json.dumps(remote)+') { id name files { signed } signatures { public_id name email action { name } link { short_link } signed { created_at } rejected { created_at } } } }'
-                    result=autentique_request({'query':q})['document']; sig=result['signatures']
-                    state='RECUSADO' if any(x.get('rejected') for x in sig) else 'ASSINADO' if len(sig)==4 and all(x.get('signed') for x in sig) else 'PENDENTE'
-                    query('UPDATE signature_requests SET state=%s,details=%s WHERE loan=%s',(state,Jsonb(result),lid)); st.rerun()
-                except Exception: st.error('Não foi possível consultar o Autentique.')
-            details=entry['details'] or {}
-            for s in details.get('signatures',[]):
-                st.write(s.get('name') or s.get('email') or 'SIGNATÁRIO', '—', 'ASSINADO' if s.get('signed') else 'RECUSADO' if s.get('rejected') else 'PENDENTE / NÃO CONSULTADO')
+            st.write('SITUAÇÃO DO DOCUMENTO:',entry['state'])
+            if not remote:
+                st.warning('Confira o painel Autentique. Reenvio automático bloqueado.'); continue
+            if st.button('ATUALIZAR SITUAÇÃO',key=f'refresh_sig_{lid}',disabled=not token):
+                attempts[str(remote)]=time.time()
+                with st.spinner('CONSULTANDO AUTENTIQUE...'):
+                    ok,failed=sync_signature_entries([entry])
+                if ok: st.rerun()
+                else: st.error('NÃO FOI POSSÍVEL CONFIRMAR A SITUAÇÃO NO AUTENTIQUE. DADOS ANTERIORES PRESERVADOS.')
+            if signature_last_checked(entry):
+                st.caption('ÚLTIMA CONSULTA CONFIRMADA: '+signature_date_label(signature_last_checked(entry)))
+            if debtor_state=='CONCLUIDA':
+                st.success('ASSINATURA DO CLIENTE: CONCLUÍDA')
+            elif debtor_state=='VALIDACAO_PENDENTE':
+                st.warning('CLIENTE ASSINOU — ETAPA DE ASSINATURA CONCLUÍDA. VALIDAÇÃO DE IDENTIDADE PENDENTE NO AUTENTIQUE.')
+            elif debtor_state in ('RECUSADA','VALIDACAO_RECUSADA'):
+                st.error('ASSINATURA DO CLIENTE: '+title_status)
+            elif debtor_state=='NAO_IDENTIFICADA':
+                st.warning('NÃO FOI POSSÍVEL IDENTIFICAR O CLIENTE ENTRE OS SIGNATÁRIOS. CONFIRA O PAINEL AUTENTIQUE.')
+            else:
+                st.info('ASSINATURA DO CLIENTE: '+title_status)
+            # Cliente primeiro; demais signatários continuam visíveis separadamente.
+            ordered=([debtor]+[s for s in signatures if s is not debtor]) if debtor is not None else signatures
+            for idx,s in enumerate(ordered,1):
+                status_code=individual_signature_state(s)
+                name=(entry.get('debtor_name') if s is debtor else None) or s.get('name') or (s.get('user_data') or {}).get('name') or (s.get('user') or {}).get('name') or s.get('email') or 'SIGNATÁRIO'
+                label=('CLIENTE — ' if s is debtor else '')+str(name)+' — '+SIGNATURE_LABELS[status_code]
+                st.write(label)
+                if status_code in ('CONCLUIDA','VALIDACAO_PENDENTE'):
+                    dates=[t for t in (event_timestamp(s,'signed'),event_timestamp(s,'signed_unapproved')) if t is not None]
+                    if dates: st.caption('ASSINATURA REGISTRADA EM '+signature_date_label(max(dates)))
                 link=(s.get('link') or {}).get('short_link')
                 if link:
                     st.code(link,language=None)
-                    if link.startswith('https://'): st.link_button('ABRIR LINK DE ASSINATURA',link)
-                elif not s.get('signed') and not s.get('rejected'):
+                    if link.startswith('https://'): st.link_button(f'ABRIR LINK DE ASSINATURA ({idx}) — {lid}',link)
+                elif status_code in ('PENDENTE','NAO_CONSULTADA'):
                     st.caption('LINK NÃO DISPONÍVEL. ATUALIZE A SITUAÇÃO OU CONSULTE O PAINEL AUTENTIQUE.')
             if entry['state']=='ASSINADO' and (details.get('files') or {}).get('signed'):
-                st.link_button('ABRIR PDF ASSINADO',details['files']['signed'])
-            st.link_button('PAINEL AUTENTIQUE','https://painel.autentique.com.br/')
+                st.link_button(f'ABRIR PDF ASSINADO — {lid}',details['files']['signed'])
+            st.link_button(f'PAINEL AUTENTIQUE — {lid}','https://painel.autentique.com.br/')
 
 def emit_documents(l):
     p=query('SELECT * FROM people WHERE id=%s',(l['client'],))[0]
@@ -374,7 +596,7 @@ def emit_documents(l):
     if l['notes']=='Por parcela': st.info('CONTRATO ANTERIOR: MANTIDO O MODELO ORIGINAL DE NOTAS POR PARCELA.')
     st.download_button('Emitir Nota Promissória',notes(l,p,c,items,l['notes']=='Única'),f"promissorias_{l['id']}.pdf",mime='application/pdf',key=f"nota_{l['id']}")
     signature_panel(l,p,c,items)
-st.sidebar.title('Sistema • V3.5.7 WEB')
+st.sidebar.title('Sistema • V3.5.8 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas']
 icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎']
