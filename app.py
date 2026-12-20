@@ -596,7 +596,118 @@ def emit_documents(l):
     if l['notes']=='Por parcela': st.info('CONTRATO ANTERIOR: MANTIDO O MODELO ORIGINAL DE NOTAS POR PARCELA.')
     st.download_button('Emitir Nota Promissória',notes(l,p,c,items,l['notes']=='Única'),f"promissorias_{l['id']}.pdf",mime='application/pdf',key=f"nota_{l['id']}")
     signature_panel(l,p,c,items)
-st.sidebar.title('Sistema • V3.5.8 WEB')
+# Edit an existing client in place: the ID and six-digit code never change.
+CLIENT_EDIT_FIELDS=('name','tax','rg','address','phone','email','city','qualification',
+                    'credit_limit','income','workplace','guarantee')
+CLIENT_TYPES=('pessoa física','pessoa jurídica de direito privado')
+
+def normalized_client_edit(row):
+    result={}
+    for field in CLIENT_EDIT_FIELDS:
+        value=row.get(field)
+        if field in ('credit_limit','income'):
+            result[field]=None if value is None else dec(value)
+        else:
+            value=str(value or '').strip()
+            result[field]=value if field in ('tax','phone','email','qualification') else value.upper()
+    return result
+
+def save_client_edit(person_id, original, submitted):
+    import re
+    before=normalized_client_edit(original)
+    after=normalized_client_edit(submitted)
+    if not all(after[k] for k in ('name','tax','address','city')):
+        raise ValueError('PREENCHA NOME, CPF/CNPJ, ENDEREÇO E CIDADE/UF.')
+    changes={field:after[field] for field in CLIENT_EDIT_FIELDS if before[field]!=after[field]}
+    if 'tax' in changes or 'qualification' in changes:
+        digits=re.sub(r'[^0-9]','',after['tax'])
+        expected=11 if after['qualification']==CLIENT_TYPES[0] else 14
+        if not re.fullmatch(r'[0-9./\-\s]+',after['tax']) or len(digits)!=expected:
+            raise ValueError('INFORME CPF COM 11 DÍGITOS PARA PESSOA FÍSICA OU CNPJ COM 14 DÍGITOS PARA PESSOA JURÍDICA.')
+    else:
+        digits=re.sub(r'[^0-9]','',after['tax'])
+    if any(after[k] is not None and after[k]<0 for k in ('credit_limit','income')):
+        raise ValueError('LIMITE E RENDA NÃO PODEM SER NEGATIVOS.')
+    if not changes:
+        return False
+    with db() as conn:
+        # Serialize the duplicate check among simultaneous tax edits.
+        if 'tax' in changes:
+            conn.execute('SELECT pg_advisory_xact_lock(270602)')
+        latest=conn.execute("SELECT * FROM people WHERE id=%s AND kind='cliente' FOR UPDATE",(person_id,)).fetchone()
+        if latest is None:
+            raise ValueError('CLIENTE NÃO LOCALIZADO. FECHE A EDIÇÃO E CONSULTE O CADASTRO NOVAMENTE.')
+        current=normalized_client_edit(latest)
+        if any(current[k]!=before[k] and current[k]!=after[k] for k in changes):
+            raise ValueError('O CADASTRO FOI ALTERADO EM OUTRA SESSÃO. CANCELE E ABRA A EDIÇÃO NOVAMENTE.')
+        if 'tax' in changes or 'qualification' in changes:
+            final_tax=changes.get('tax',current['tax'])
+            final_qual=changes.get('qualification',current['qualification'])
+            digits=re.sub(r'[^0-9]','',final_tax)
+            if len(digits)!=(11 if final_qual==CLIENT_TYPES[0] else 14):
+                raise ValueError('CPF/CNPJ INCOMPATÍVEL COM O TIPO DE PESSOA. REABRA A EDIÇÃO.')
+            if 'tax' in changes and digits!=re.sub(r'[^0-9]','',current['tax']):
+                duplicate=conn.execute("SELECT id FROM people WHERE kind='cliente' AND id<>%s AND regexp_replace(tax, '[^0-9]', '', 'g')=%s LIMIT 1",(person_id,digits)).fetchone()
+                if duplicate:
+                    raise ValueError('ESTE CPF/CNPJ JÁ ESTÁ CADASTRADO PARA OUTRO CLIENTE.')
+        # Only changed fields are written. Column names come from the fixed list;
+        # all user values are parameters. Other modules and attachments are untouched.
+        columns=[k for k in CLIENT_EDIT_FIELDS if k in changes]
+        assignments=', '.join(k+'=%s' for k in columns)
+        values=tuple(changes[k] for k in columns)+(person_id,)
+        saved=conn.execute("UPDATE people SET "+assignments+" WHERE id=%s AND kind='cliente' RETURNING id",values).fetchone()
+        if saved is None:
+            raise ValueError('CLIENTE NÃO LOCALIZADO.')
+    return True
+
+def client_edit_form(person, original):
+    pid=person['id']
+    original=normalized_client_edit(original)
+    st.subheader('EDITAR CADASTRO')
+    st.caption(f"CÓDIGO DO CLIENTE: {person['client_code']} (NÃO ALTERÁVEL)")
+    with st.form(f'edit_client_form_{pid}_{st.session_state.get("client_edit_revision",0)}'):
+        a,b=st.columns(2)
+        name=a.text_input('Nome / razão social',value=original['name'],key=f'edit_client_name_{pid}')
+        tax=b.text_input('CPF/CNPJ',value=original['tax'],key=f'edit_client_tax_{pid}')
+        rg=a.text_input('RG',value=original['rg'],key=f'edit_client_rg_{pid}')
+        city=b.text_input('Cidade / UF',value=original['city'],key=f'edit_client_city_{pid}')
+        phone=a.text_input('Telefone',value=original['phone'],key=f'edit_client_phone_{pid}')
+        email=b.text_input('E-mail',value=original['email'],key=f'edit_client_email_{pid}')
+        address=st.text_area('Endereço completo',value=original['address'],key=f'edit_client_address_{pid}')
+        qualifications=list(CLIENT_TYPES)
+        if original['qualification'] not in qualifications:
+            qualifications.append(original['qualification'])
+        qualification=st.radio('Tipo de pessoa',qualifications,index=qualifications.index(original['qualification']),horizontal=True,
+                               format_func=lambda x:'PESSOA FÍSICA' if x==CLIENT_TYPES[0] else 'PESSOA JURÍDICA' if x==CLIENT_TYPES[1] else str(x).upper(),key=f'edit_client_type_{pid}')
+        st.markdown('**INFORMAÇÕES FINANCEIRAS**')
+        a,b=st.columns(2)
+        limit=a.number_input('Limite (R$)',min_value=0.0,value=float(original['credit_limit']) if original['credit_limit'] is not None else None,step=100.0,format='%.2f',key=f'edit_client_limit_{pid}')
+        income=b.number_input('Renda mensal (R$)',min_value=0.0,value=float(original['income']) if original['income'] is not None else None,step=100.0,format='%.2f',key=f'edit_client_income_{pid}')
+        workplace=st.text_input('Local de trabalho',value=original['workplace'],key=f'edit_client_work_{pid}')
+        guarantee=st.text_area('Garantia',value=original['guarantee'],key=f'edit_client_guarantee_{pid}')
+        st.caption('OS CONTRATOS E ANEXOS CONTINUAM VINCULADOS. DOCUMENTOS JÁ ENVIADOS AO AUTENTIQUE NÃO SÃO ALTERADOS; NOVAS EMISSÕES USARÃO OS DADOS ATUALIZADOS.')
+        a,b=st.columns(2)
+        save=a.form_submit_button('SALVAR ALTERAÇÕES')
+        cancel=b.form_submit_button('CANCELAR EDIÇÃO')
+    if cancel:
+        st.session_state.pop('client_edit',None)
+        st.rerun()
+    if save:
+        values={'name':name,'tax':tax,'rg':rg,'address':address,'phone':phone,'email':email,'city':city,'qualification':qualification,
+                'credit_limit':limit,'income':income,'workplace':workplace,'guarantee':guarantee}
+        try:
+            changed=save_client_edit(pid,original,values)
+        except ValueError as exc:
+            st.error(str(exc))
+        except psycopg.Error:
+            st.error('NÃO FOI POSSÍVEL SALVAR. VERIFIQUE A CONEXÃO E TENTE NOVAMENTE.')
+        else:
+            st.session_state.pop('client_edit',None)
+            st.session_state['client_edit_notice']='CADASTRO ATUALIZADO COM SUCESSO!' if changed else 'NENHUMA ALTERAÇÃO NECESSÁRIA.'
+            st.rerun()
+
+
+st.sidebar.title('Sistema • V3.5.9 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas']
 icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎']
@@ -604,6 +715,8 @@ if 'nav_page' not in st.session_state: st.session_state.nav_page=pages[0]
 for label,icon in zip(pages,icons):
     if st.sidebar.button(icon+'  '+label.upper(),key='nav_'+label,type='primary' if st.session_state.nav_page==label else 'secondary',use_container_width=True):
         
+        if label!='Clientes':
+            st.session_state.pop('client_edit',None)
         if label=='Empréstimos':
             st.session_state['loan_reset_pending']=True
             st.session_state.pop('contract_saved',None)
@@ -618,6 +731,8 @@ if page=='Dashboard':
 elif page in ['Clientes','Credores']:
     kind='cliente' if page=='Clientes' else 'credor'; st.title(page)
     if st.session_state.pop('person_saved',False): st.success('Cadastro salvo com sucesso!')
+    notice=st.session_state.pop('client_edit_notice',None)
+    if notice: st.success(notice)
     with st.form('person_'+kind+'_'+str(st.session_state.get('person_revision',0))):
         st.subheader('Novo cadastro')
         a,b=st.columns(2)
@@ -646,11 +761,19 @@ elif page in ['Clientes','Credores']:
         with st.expander(f"{person['client_code']} — {person['name']} — {person['tax']}" if kind=='cliente' else f"{person['name']} — {person['tax']}"):
             st.write('**Endereço:**',person['address']); st.write('**Cidade / UF:**',person['city']); st.write('**RG:**',person['rg']); st.write('**Telefone:**',person['phone'] or 'Não informado'); st.write('**E-mail:**',person['email'] or 'Não informado')
             if kind=='cliente':
-                with st.form('credit_'+str(person['id'])):
-                    a,b=st.columns(2); lim=a.number_input('Limite (R$)',min_value=0.0,value=float(person['credit_limit']) if person['credit_limit'] is not None else None); inc=b.number_input('Renda mensal (R$)',min_value=0.0,value=float(person['income']) if person['income'] is not None else None)
-                    work=st.text_input('Local de trabalho',value=person['workplace'] or ''); guar=st.text_area('Garantia',value=person['guarantee'] or '')
-                    if st.form_submit_button('Atualizar informações financeiras'):
-                        query('UPDATE people SET credit_limit=%s,income=%s,workplace=%s,guarantee=%s WHERE id=%s',(lim,inc,work.upper(),guar.upper(),person['id'])); st.session_state.person_saved=True; st.rerun()
+                active=st.session_state.get('client_edit') or {}
+                if active.get('id')==person['id']:
+                    client_edit_form(person,active['original'])
+                else:
+                    if st.button('EDITAR CADASTRO',key=f"edit_client_{person['id']}"):
+                        st.session_state['client_edit']={'id':person['id'],'original':dict(person)}
+                        st.session_state['client_edit_revision']=st.session_state.get('client_edit_revision',0)+1
+                        st.rerun()
+                    with st.form('credit_'+str(person['id'])):
+                        a,b=st.columns(2); lim=a.number_input('Limite (R$)',min_value=0.0,value=float(person['credit_limit']) if person['credit_limit'] is not None else None); inc=b.number_input('Renda mensal (R$)',min_value=0.0,value=float(person['income']) if person['income'] is not None else None)
+                        work=st.text_input('Local de trabalho',value=person['workplace'] or ''); guar=st.text_area('Garantia',value=person['guarantee'] or '')
+                        if st.form_submit_button('Atualizar informações financeiras'):
+                            query('UPDATE people SET credit_limit=%s,income=%s,workplace=%s,guarantee=%s WHERE id=%s',(lim,inc,work.upper(),guar.upper(),person['id'])); st.session_state.person_saved=True; st.rerun()
                 st.markdown('**DOCUMENTOS E SELFIES**')
                 for att in query('SELECT id,category,filename,mime FROM client_attachments WHERE person=%s ORDER BY id',(person['id'],)):
                     if st.checkbox(att['category']+' — '+att['filename'],key='att_'+str(att['id'])):
