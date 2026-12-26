@@ -755,7 +755,7 @@ def client_edit_form(person, original):
             st.rerun()
 
 
-st.sidebar.title('Sistema • V3.5.10 WEB')
+st.sidebar.title('Sistema • V3.5.11 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas']
 icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎']
@@ -763,6 +763,8 @@ if 'nav_page' not in st.session_state: st.session_state.nav_page=pages[0]
 for label,icon in zip(pages,icons):
     if st.sidebar.button(icon+'  '+label.upper(),key='nav_'+label,type='primary' if st.session_state.nav_page==label else 'secondary',use_container_width=True):
         
+        # Entering the module always returns to the customer list.
+        st.session_state.pop('client_new_open',None)
         if label!='Clientes':
             st.session_state.pop('client_edit',None)
         if label=='Empréstimos':
@@ -781,28 +783,47 @@ elif page in ['Clientes','Credores']:
     if st.session_state.pop('person_saved',False): st.success('Cadastro salvo com sucesso!')
     notice=st.session_state.pop('client_edit_notice',None)
     if notice: st.success(notice)
-    with st.form('person_'+kind+'_'+str(st.session_state.get('person_revision',0))):
-        st.subheader('Novo cadastro')
-        a,b=st.columns(2)
-        name=a.text_input('Nome / razão social'); tax=b.text_input('CPF/CNPJ'); rg=a.text_input('RG'); city=b.text_input('Cidade / UF'); phone=a.text_input('Telefone'); email=b.text_input('E-mail'); address=st.text_area('Endereço completo'); qual=st.radio('Tipo de pessoa',['pessoa física','pessoa jurídica de direito privado'],horizontal=True,format_func=lambda x:'PESSOA FÍSICA' if x=='pessoa física' else 'PESSOA JURÍDICA')
-        files=[]
-        limit=income=workplace=guarantee=None
-        if kind=='cliente':
-            st.subheader('Informações financeiras')
-            a,b=st.columns(2); limit=a.number_input('Limite (R$)',min_value=0.0,value=None,step=100.0); income=b.number_input('Renda mensal (R$)',min_value=0.0,value=None,step=100.0)
-            workplace=st.text_input('Local de trabalho'); guarantee=st.text_area('Garantia')
-            files=attachment_inputs('new_'+str(st.session_state.get('person_revision',0)))
-        if st.form_submit_button('Cadastrar'):
-            if not all([name.strip(),tax.strip(),address.strip(),city.strip()]): st.error('Preencha os campos essenciais.')
+    if kind=='cliente' and not st.session_state.get('client_new_open',False):
+        if st.button('NOVO CADASTRO',key='open_new_client',type='primary'):
+            st.session_state['client_new_open']=True
+            st.session_state.person_revision=st.session_state.get('person_revision',0)+1
+            st.rerun()
+    if kind!='cliente' or st.session_state.get('client_new_open',False):
+        with st.form('person_'+kind+'_'+str(st.session_state.get('person_revision',0))):
+            st.subheader('Novo cadastro')
+            a,b=st.columns(2)
+            name=a.text_input('Nome / razão social'); tax=b.text_input('CPF/CNPJ'); rg=a.text_input('RG'); city=b.text_input('Cidade / UF'); phone=a.text_input('Telefone'); email=b.text_input('E-mail'); address=st.text_area('Endereço completo'); qual=st.radio('Tipo de pessoa',['pessoa física','pessoa jurídica de direito privado'],horizontal=True,format_func=lambda x:'PESSOA FÍSICA' if x=='pessoa física' else 'PESSOA JURÍDICA')
+            files=[]
+            limit=income=workplace=guarantee=None
+            if kind=='cliente':
+                st.subheader('Informações financeiras')
+                a,b=st.columns(2); limit=a.number_input('Limite (R$)',min_value=0.0,value=None,step=100.0); income=b.number_input('Renda mensal (R$)',min_value=0.0,value=None,step=100.0)
+                workplace=st.text_input('Local de trabalho'); guarantee=st.text_area('Garantia')
+                files=attachment_inputs('new_'+str(st.session_state.get('person_revision',0)))
+            if kind=='cliente':
+                save_col,cancel_col=st.columns(2)
+                save_new=save_col.form_submit_button('CADASTRAR',type='primary')
+                cancel_new=cancel_col.form_submit_button('CANCELAR')
             else:
-                try: validate_files(files)
-                except ValueError as e: st.error(str(e)); st.stop()
-                with db() as conn:
-                    person_id=conn.execute('INSERT INTO people(kind,name,tax,rg,address,phone,email,city,qualification,credit_limit,income,workplace,guarantee) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id',(kind,name.upper(),tax,rg.upper(),address.upper(),phone,email,city.upper(),qual,limit,income,workplace.upper() if workplace else workplace,guarantee.upper() if guarantee else guarantee)).fetchone()['id']
+                save_new=st.form_submit_button('Cadastrar')
+                cancel_new=False
+            if cancel_new:
+                st.session_state.pop('client_new_open',None)
+                st.session_state.person_revision=st.session_state.get('person_revision',0)+1
+                st.rerun()
+            if save_new:
+                if not all([name.strip(),tax.strip(),address.strip(),city.strip()]): st.error('Preencha os campos essenciais.')
+                else:
+                    try: validate_files(files)
+                    except ValueError as e: st.error(str(e)); st.stop()
+                    with db() as conn:
+                        person_id=conn.execute('INSERT INTO people(kind,name,tax,rg,address,phone,email,city,qualification,credit_limit,income,workplace,guarantee) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id',(kind,name.upper(),tax,rg.upper(),address.upper(),phone,email,city.upper(),qual,limit,income,workplace.upper() if workplace else workplace,guarantee.upper() if guarantee else guarantee)).fetchone()['id']
+                        if kind=='cliente':
+                            conn.execute("UPDATE people SET client_code=nextval('client_code_seq') WHERE id=%s",(person_id,))
+                        save_files(conn,person_id,files)
                     if kind=='cliente':
-                        conn.execute("UPDATE people SET client_code=nextval('client_code_seq') WHERE id=%s",(person_id,))
-                    save_files(conn,person_id,files)
-                st.session_state.person_revision=st.session_state.get('person_revision',0)+1; st.session_state.person_saved=True; st.rerun()
+                        st.session_state.pop('client_new_open',None)
+                    st.session_state.person_revision=st.session_state.get('person_revision',0)+1; st.session_state.person_saved=True; st.rerun()
     st.subheader('Cadastros existentes')
     if kind=='cliente':
         client_filters=client_search_fields()
