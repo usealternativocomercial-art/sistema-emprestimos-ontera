@@ -238,7 +238,7 @@ def contract(l,p,c,items,positions=None):
     m.pop('[DATA DE VENCIMENTO DAS PARCELAS ]')
     m['no valor de R$ [VALOR DA PARCELA, E COM VALOR POR EXTENSO] vencendo em [DATA DE VENCIMENTO DAS PARCELAS ]']='com os seguintes valores e vencimentos: '+ '; '.join(f"{x['number']}ª parcela: R$ {money(v)} ({ext(v)}), vencimento em {x['due']:%d/%m/%Y}" for x,v in zip(items,vals))
     if l['notes']=='Única':
-        m['Para cada parcela descrita na\u00a0Cláusula 3, o\u00a0DEVEDOR\u00a0apresenta uma nota promissória, que custodiadas pelo\u00a0CREDOR, serão resgatadas na data de vencimento de cada parcela correspondente.'] = f'O DEVEDOR apresenta uma única nota promissória no valor total de R$ {money(total)} ({ext(total)}), com vencimento em {min(x["due"] for x in items):%d/%m/%Y}. O cronograma de pagamento da Cláusula 3 permanece aplicável. Os pagamentos serão abatidos do saldo da mesma dívida, vedada a cobrança em duplicidade. A nota será devolvida após a quitação integral.'
+        m['Para cada parcela descrita na\u00a0Cláusula 3, o\u00a0DEVEDOR\u00a0apresenta uma nota promissória, que custodiadas pelo\u00a0CREDOR, serão resgatadas na data de vencimento de cada parcela correspondente.'] = f'O DEVEDOR apresenta uma única nota promissória no valor total de R$ {money(total)} ({ext(total)}), com vencimento em {min(x["due"] for x in items):%d/%m/%Y}. O cronograma de pagamento da Cláusula 3 permanece aplicável.'
         m['quando do resgate das respectivas notas promissórias pelo\u00a0DEVEDOR'] = 'conforme os vencimentos pactuados na Cláusula 3'
     b=BytesIO()
     with ZipFile(Path(__file__).with_name('modelo.docx')) as src, ZipFile(b,'w') as dst:
@@ -921,11 +921,17 @@ def filter_debtor_records(records, name='', document='', *, name_key='name', tax
     candidates=[{'name':r.get(name_key),'tax':r.get(tax_key),'record':r} for r in records]
     return [r['record'] for r in filter_client_records(candidates,name,document)]
 
+def clear_loan_form(include_search=False):
+    # Reset the draft whenever a different debtor is searched/selected.
+    prefixes=('loan_form_','manual_due_','manual_value_')
+    if include_search: prefixes+=('loan_debtor_',)
+    for k in list(st.session_state.keys()):
+        if k.startswith(prefixes) or (include_search and k=='loan_cpf'):
+            del st.session_state[k]
+
 def reset_debtor_selection(prefix):
     st.session_state.pop(prefix+'_debtor_selected',None)
-    if prefix=='reneg':
-        st.session_state.pop('reneg_existing',None)
-        st.session_state.pop('reneg_source',None)
+    reset_debtor_related(prefix)
 
 def debtor_search_fields(prefix):
     a,b=st.columns([2,1])
@@ -972,6 +978,8 @@ def reset_debtor_related(prefix):
     if prefix=='reneg':
         st.session_state.pop('reneg_existing',None)
         st.session_state.pop('reneg_source',None)
+    elif prefix=='loan':
+        clear_loan_form()
 
 
 def clear_client_search():
@@ -1102,7 +1110,7 @@ def client_edit_form(person, original):
             st.rerun()
 
 
-st.sidebar.title('Sistema • V3.6.2 WEB')
+st.sidebar.title('Sistema • V3.6.4 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas','Renegociações']
 icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎','↔']
@@ -1231,19 +1239,23 @@ elif page in ['Clientes','Credores']:
 elif page=='Empréstimos':
     st.title(page)
     if st.session_state.pop('loan_reset_pending',False):
-        for k in list(st.session_state.keys()):
-            if k.startswith(('loan_form_', 'manual_due_', 'manual_value_')) or k=='loan_cpf':
-                del st.session_state[k]
+        clear_loan_form(include_search=True)
     saved=st.session_state.pop('contract_saved',None)
     if saved:
         st.success(f'CONTRATO {saved} CRIADO COM SUCESSO! ACESSE CONSULTAR CONTRATOS PARA EMITIR DOCUMENTOS E SOLICITAR ASSINATURA.')
-    term=st.text_input('CPF DO CLIENTE',placeholder='000.000.000-00',key='loan_cpf').strip()
-    digits=''.join(filter(str.isdigit,term))
-    if len(digits)!=11 or any(not (ch.isdigit() or ch in '.- ') for ch in term):
-        st.info('INFORME O CPF COMPLETO DO CLIENTE.'); st.stop()
-    clients=query("SELECT * FROM people WHERE kind='cliente' AND regexp_replace(tax, '[^0-9]', '', 'g')=%s",(digits,))
-    if len(clients)!=1: st.warning('CLIENTE NÃO ENCONTRADO OU CPF DUPLICADO.'); st.stop()
-    p=clients[0]; st.success('CLIENTE: '+p['name'].upper())
+    p=select_debtor('loan')
+    if p is None: st.stop()
+    # Preserve the prior guard against ambiguous or malformed documents, even
+    # when the client was located by name instead of entering the document.
+    document=str(p.get('tax') or '').strip()
+    try:
+        if not document: raise ValueError('DOCUMENTO AUSENTE')
+        filter_debtor_records([],document=document)
+    except ValueError:
+        st.warning('CPF/CNPJ DO CLIENTE INVÁLIDO. CORRIJA O CADASTRO ANTES DE EMITIR O EMPRÉSTIMO.'); st.stop()
+    document_matches=query("SELECT id FROM people WHERE kind='cliente' AND regexp_replace(tax, '[^0-9]', '', 'g')=regexp_replace(%s, '[^0-9]', '', 'g')",(document,))
+    if len(document_matches)!=1 or document_matches[0]['id']!=p['id']:
+        st.warning('CLIENTE NÃO LOCALIZADO OU CPF/CNPJ DUPLICADO. CONFIRA O CADASTRO.'); st.stop()
     creditors=query("SELECT * FROM people WHERE kind='credor'")
     if not creditors: st.warning('CADASTRE UM CREDOR PRIMEIRO.'); st.stop()
     c=st.selectbox('CREDOR',creditors,format_func=lambda x:x['name'].upper(),index=None,key='loan_form_creditor')
