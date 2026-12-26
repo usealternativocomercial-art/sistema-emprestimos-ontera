@@ -251,16 +251,6 @@ def contract(l,p,c,items,positions=None):
     body=ParagraphStyle('body',fontName='Helvetica',fontSize=11,leading=15,spaceAfter=7)
     title=ParagraphStyle('title',parent=body,fontName='Helvetica-Bold',fontSize=14,leading=18,alignment=1,spaceAfter=18)
     story.append(Paragraph(f'Contrato nº {l["id"]}',body))
-    if agreement:=l.get('_renegotiation'):
-        origin=agreement['source_loan']; amount=agreement['original_balance']; agreed=agreement['agreed_total']
-        numbers=', '.join(str(x['number']) for x in agreement['source_snapshot'])
-        text=(f"RENEGOCIAÇÃO DO CONTRATO Nº {origin}. Saldo em aberto na elaboração: R$ {money(amount)}. "
-              f"Parcelas originárias abrangidas: {numbers}. Valor total do novo acordo: R$ {money(agreed)}. "
-              "Não há nova liberação de dinheiro. Com a assinatura de todas as partes e testemunhas, "
-              "o cronograma deste instrumento substitui o saldo das parcelas originárias indicadas. "
-              "Os pagamentos anteriormente realizados são preservados; os títulos relativos ao saldo substituído "
-              "não serão cobrados em duplicidade. Alteração do saldo antes da assinatura exige conferência e regularização do acordo.")
-        story.append(Paragraph(escape(text),body))
     paragraphs=[line.strip() for p in doc.paragraphs for line in p.text.splitlines() if line.strip()]
     i=0; signature_index=0
     while i<len(paragraphs):
@@ -1040,7 +1030,7 @@ def client_edit_form(person, original):
             st.rerun()
 
 
-st.sidebar.title('Sistema • V3.6.0 WEB')
+st.sidebar.title('Sistema • V3.6.1 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas','Renegociações']
 icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎','↔']
