@@ -576,7 +576,8 @@ def signature_date_label(stamp):
 def signatures_page():
     import time
     st.title('ASSINATURAS')
-    entries=query('''SELECT sr.*, p.name AS debtor_name, p.email AS debtor_email,
+    name,document=debtor_search_fields('signatures')
+    entries=query('''SELECT sr.*, p.name AS debtor_name, p.tax AS debtor_tax, p.email AS debtor_email,
                     p.phone AS debtor_phone, c.name AS creditor_name, rn.state AS agreement_state
                     FROM signature_requests sr LEFT JOIN loans l ON l.id=sr.loan
                     LEFT JOIN people p ON p.id=l.client LEFT JOIN people c ON c.id=l.creditor
@@ -599,7 +600,14 @@ def signatures_page():
             if failed: st.warning(f'{failed} CONSULTA(S) NÃO CONFIRMADA(S). MANTIDAS AS ÚLTIMAS INFORMAÇÕES DISPONÍVEIS.')
     else:
         st.info('CONFIGURE O TOKEN AUTENTIQUE PARA ATUALIZAR AS ASSINATURAS.')
-    for entry in entries:
+    try:
+        visible=filter_debtor_records(entries,name,document,name_key='debtor_name',tax_key='debtor_tax')
+    except ValueError as exc:
+        st.warning(str(exc)); return
+    if not visible:
+        st.info('NENHUMA SOLICITAÇÃO DE ASSINATURA ENCONTRADA PARA OS FILTROS INFORMADOS.'); return
+    if name or document: st.caption(f'{len(visible)} CONTRATO(S) ENCONTRADO(S)')
+    for entry in visible:
         lid=entry['loan'];remote=entry['remote_id']
         details=signature_details(entry); meta=details.get('_ontera') or {}
         signatures=details.get('signatures') or []
@@ -607,6 +615,7 @@ def signatures_page():
         debtor_state=individual_signature_state(debtor) if debtor is not None else ('NAO_IDENTIFICADA' if signatures else 'NAO_CONSULTADA')
         title_status=SIGNATURE_LABELS[debtor_state]
         with st.expander(f"CONTRATO {lid} — {(entry['debtor_name'] or 'CLIENTE NÃO LOCALIZADO').upper()} — CLIENTE: {title_status}"):
+            if entry.get('debtor_tax'): st.write('CPF/CNPJ DO DEVEDOR:',entry['debtor_tax'])
             st.write('PROTOCOLO:',remote or 'NÃO CONFIRMADO')
             st.write('SITUAÇÃO DO DOCUMENTO:',entry['state'])
             if entry.get('agreement_state'): st.write('RENEGOCIAÇÃO:',RENEG_LABELS[entry['agreement_state']])
@@ -790,16 +799,14 @@ def renegotiations_page():
     refresh_pending_agreements()
     if notice:=st.session_state.pop('reneg_notice',None): st.success(notice)
     st.caption('O SALDO ORIGINAL PERMANECE EM ABERTO ATÉ A CONFIRMAÇÃO DE TODAS AS ASSINATURAS. A ATIVAÇÃO NÃO É RECEBIMENTO EM CAIXA. CONSULTA AUTOMÁTICA A CADA 3 MINUTOS NESTA ABA.')
-    term=st.text_input('CPF/CNPJ DO DEVEDOR',key='reneg_tax',placeholder='COM OU SEM PONTUAÇÃO').strip()
-    digits=''.join(ch for ch in term if ch.isdigit())
-    if len(digits) not in (11,14) or any(not(ch.isdigit() or ch in '.-/ ') for ch in term):
-        st.info('INFORME O CPF OU CNPJ COMPLETO DO CLIENTE.'); return
-    data=query(VIEW+" WHERE regexp_replace(p.tax, '[^0-9]', '', 'g')=%s ORDER BY i.due,i.id",(digits,))
+    debtor=select_debtor('reneg')
+    if debtor is None: return
+    data=query(VIEW+" WHERE l.client=%s ORDER BY i.due,i.id",(debtor['id'],))
     debts=[x for x in data if x['saldo']>0]
     agreements=query("""SELECT rn.*,p.name AS cliente,sr.state AS signature_state,sr.remote_id,
         l.issued FROM renegotiations rn JOIN loans l ON l.id=rn.new_loan JOIN people p ON p.id=l.client
         LEFT JOIN signature_requests sr ON sr.loan=l.id
-        WHERE regexp_replace(p.tax,'[^0-9]','','g')=%s ORDER BY rn.created_at DESC""",(digits,))
+        WHERE l.client=%s ORDER BY rn.created_at DESC""",(debtor['id'],))
     if agreements:
         st.subheader('ACORDOS REGISTRADOS')
         st.dataframe(pd.DataFrame([{'ORIGINAL':x['source_loan'],'NOVO ACORDO':x['new_loan'],'SALDO ORIGINAL':money(x['original_balance']),
@@ -901,6 +908,71 @@ def filter_client_records(people, name='', document='', code=''):
             continue
         result.append(person)
     return result
+
+
+# Shared debtor lookup: use the existing accent-insensitive client search,
+# but require the complete document when CPF/CNPJ is supplied.
+def filter_debtor_records(records, name='', document='', *, name_key='name', tax_key='tax'):
+    import re
+    document=str(document or '').strip()
+    if document and (not re.fullmatch(r'[0-9.\-/\s]+',document)
+                     or len(re.sub(r'[^0-9]','',document)) not in (11,14)):
+        raise ValueError('INFORME UM CPF COM 11 DÍGITOS OU CNPJ COM 14 DÍGITOS.')
+    candidates=[{'name':r.get(name_key),'tax':r.get(tax_key),'record':r} for r in records]
+    return [r['record'] for r in filter_client_records(candidates,name,document)]
+
+def reset_debtor_selection(prefix):
+    st.session_state.pop(prefix+'_debtor_selected',None)
+    if prefix=='reneg':
+        st.session_state.pop('reneg_existing',None)
+        st.session_state.pop('reneg_source',None)
+
+def debtor_search_fields(prefix):
+    a,b=st.columns([2,1])
+    name=a.text_input('NOME DO DEVEDOR',placeholder='NOME COMPLETO OU PARCIAL',
+                      key=prefix+'_debtor_name',on_change=reset_debtor_selection,args=(prefix,))
+    document=b.text_input('CPF/CNPJ DO DEVEDOR',placeholder='COM OU SEM PONTUAÇÃO',
+                          key=prefix+'_debtor_tax',on_change=reset_debtor_selection,args=(prefix,))
+    return name.strip(),document.strip()
+
+def select_debtor(prefix):
+    name,document=debtor_search_fields(prefix)
+    if not name and not document:
+        st.info('INFORME O NOME COMPLETO OU PARCIAL DO DEVEDOR, OU O CPF/CNPJ.')
+        return None
+    try:
+        # Validate the document even when the client table has no records.
+        filter_debtor_records([],name,document)
+        people=query("SELECT id,name,tax,client_code FROM people WHERE kind='cliente' ORDER BY name,id")
+        matches=filter_debtor_records(people,name,document)
+    except ValueError as exc:
+        st.warning(str(exc)); return None
+    if not matches:
+        st.info('NENHUM CLIENTE ENCONTRADO PARA OS FILTROS INFORMADOS.')
+        return None
+    def label(person):
+        code=person.get('client_code')
+        return f"{person['name'].upper()} — CPF/CNPJ: {person['tax']}"+(f" — CÓDIGO: {code}" if code else '')
+    if len(matches)==1:
+        selected=matches[0]
+    else:
+        by_id={person['id']:person for person in matches}
+        st.caption(f'{len(matches)} CLIENTES ENCONTRADOS. SELECIONE O DEVEDOR CORRETO.')
+        selected_id=st.selectbox('SELECIONAR CLIENTE',list(by_id),index=None,
+                                 format_func=lambda pid:label(by_id[pid]),
+                                 key=prefix+'_debtor_selected',
+                                 on_change=reset_debtor_related,args=(prefix,))
+        if selected_id not in by_id: return None
+        selected=by_id[selected_id]
+    st.caption('CLIENTE LOCALIZADO: '+label(selected))
+    return selected
+
+def reset_debtor_related(prefix):
+    # Keep the chosen client, but never carry a different client's agreement.
+    if prefix=='reneg':
+        st.session_state.pop('reneg_existing',None)
+        st.session_state.pop('reneg_source',None)
+
 
 def clear_client_search():
     # Form callback executes before the inputs are recreated on rerun.
@@ -1030,7 +1102,7 @@ def client_edit_form(person, original):
             st.rerun()
 
 
-st.sidebar.title('Sistema • V3.6.1 WEB')
+st.sidebar.title('Sistema • V3.6.2 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas','Renegociações']
 icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎','↔']
@@ -1238,11 +1310,9 @@ elif page=='Consultar contratos':
     st.title('Consultar contratos')
     if st.session_state.pop('deleted_contract_notice',False): st.success('CONTRATO EXCLUÍDO DEFINITIVAMENTE DO ONTERA.')
     st.caption('Localize contratos cadastrados e consulte parcelas e documentos.')
-    term=st.text_input('CPF do cliente',placeholder='000.000.000-00').strip()
-    digits=''.join(filter(str.isdigit,term))
-    if not term: st.info('Informe o CPF completo para consultar os contratos.'); st.stop()
-    if len(digits)!=11 or any(not (ch.isdigit() or ch in '.- ') for ch in term): st.warning('Informe um CPF com 11 dígitos.'); st.stop()
-    ls=query("SELECT l.*, p.name AS cliente,p.tax AS cpf,c.name AS credor, "+AGREEMENT_FIELDS+" FROM loans l JOIN people p ON p.id=l.client JOIN people c ON c.id=l.creditor "+AGREEMENT_JOINS+" WHERE regexp_replace(p.tax, '[^0-9]', '', 'g')=%s ORDER BY l.issued DESC,l.id DESC",(digits,))
+    debtor=select_debtor('consult')
+    if debtor is None: st.stop()
+    ls=query("SELECT l.*, p.name AS cliente,p.tax AS cpf,c.name AS credor, "+AGREEMENT_FIELDS+" FROM loans l JOIN people p ON p.id=l.client JOIN people c ON c.id=l.creditor "+AGREEMENT_JOINS+" WHERE l.client=%s ORDER BY l.issued DESC,l.id DESC",(debtor['id'],))
     st.caption(f'{len(ls)} contrato(s) encontrado(s)')
     for l in ls:
         selected=l['id']
@@ -1282,22 +1352,20 @@ elif page=='Consultar contratos':
                     if st.session_state.get('contract_saved')==selected: st.session_state.pop('contract_saved',None)
                     st.session_state['deleted_contract_notice']=True
                     st.rerun()
-    if not ls: st.info('Nenhum contrato encontrado para este CPF.')
+    if not ls: st.info('NENHUM CONTRATO ENCONTRADO PARA ESTE CLIENTE.')
 elif page=='Renegociações':
     renegotiations_page()
 elif page=='Assinaturas':
     signatures_page()
 elif page=='Financeiro':
     st.title(page)
-    term=st.text_input('CPF DO DEVEDOR',placeholder='000.000.000-00').strip()
-    digits=''.join(filter(str.isdigit,term))
-    if not term: st.info('INFORME O CPF DO DEVEDOR.'); st.stop()
-    if len(digits)!=11 or any(not (ch.isdigit() or ch in '.- ') for ch in term): st.warning('INFORME UM CPF COM 11 DÍGITOS.'); st.stop()
-    data=query(VIEW+" WHERE regexp_replace(p.tax, '[^0-9]', '', 'g')=%s ORDER BY i.due,i.id",(digits,))
+    debtor=select_debtor('finance')
+    if debtor is None: st.stop()
+    data=query(VIEW+" WHERE l.client=%s ORDER BY i.due,i.id",(debtor['id'],))
     pending=[x for x in data if x['saldo']>0]
     st.metric('SALDO EM ABERTO','R$ '+money(sum(x['saldo'] for x in pending)))
     if pending: st.dataframe(pd.DataFrame([{'CONTRATO':x['loan'],'CLIENTE':x['cliente'].upper(),'PARCELA':x['number'],'VENCIMENTO':x['due'].strftime('%d/%m/%Y'),'SALDO':'R$ '+money(x['saldo']),'SITUAÇÃO':status(x).upper()} for x in pending]),hide_index=True)
-    else: st.info('NENHUM DÉBITO EM ABERTO PARA ESTE CPF.')
+    else: st.info('NENHUM DÉBITO EM ABERTO PARA ESTE CLIENTE.')
     if st.session_state.pop('payment_saved',False): st.success('BAIXA REGISTRADA COM SUCESSO.')
     if pending:
         r=st.selectbox('Parcela',pending,format_func=lambda x:f"{x['loan']} / {x['number']} - {x['cliente']} - R$ {money(x['saldo'])}")
@@ -1333,7 +1401,7 @@ elif page=='Financeiro':
                     st.session_state['payment_saved']=True
                     st.session_state['pay_revision']=st.session_state.get('pay_revision',0)+1
                     st.rerun()
-    payments=query("SELECT pay.*,i.loan, EXISTS(SELECT 1 FROM renegotiations rr WHERE rr.source_loan=i.loan AND rr.state='ATIVADA') AS locked_by_agreement FROM payments pay JOIN installments i ON i.id=pay.installment JOIN loans l ON l.id=i.loan JOIN people p ON p.id=l.client WHERE regexp_replace(p.tax, '[^0-9]', '', 'g')=%s ORDER BY pay.id DESC",(digits,)); st.subheader('Histórico'); st.dataframe(upper_frame(pd.DataFrame([{'PAGAMENTO':x['id'],'DATA':x['paid'],'VALOR':x['amount'],'ENCARGOS':x['charges'],'DESCONTO':x['discount'],'OBSERVAÇÃO':x['memo'],'ESTORNADO':'SIM' if x['reversed'] else 'NÃO'} for x in payments])),hide_index=True)
+    payments=query("SELECT pay.*,i.loan, EXISTS(SELECT 1 FROM renegotiations rr WHERE rr.source_loan=i.loan AND rr.state='ATIVADA') AS locked_by_agreement FROM payments pay JOIN installments i ON i.id=pay.installment JOIN loans l ON l.id=i.loan JOIN people p ON p.id=l.client WHERE l.client=%s ORDER BY pay.id DESC",(debtor['id'],)); st.subheader('Histórico'); st.dataframe(upper_frame(pd.DataFrame([{'PAGAMENTO':x['id'],'DATA':x['paid'],'VALOR':x['amount'],'ENCARGOS':x['charges'],'DESCONTO':x['discount'],'OBSERVAÇÃO':x['memo'],'ESTORNADO':'SIM' if x['reversed'] else 'NÃO'} for x in payments])),hide_index=True)
     active=[x for x in payments if not x['reversed'] and not x.get('locked_by_agreement')]
     if any(x.get('locked_by_agreement') for x in payments): st.caption('PAGAMENTOS DE CONTRATOS JÁ RENEGOCIADOS PERMANECEM NO HISTÓRICO E ESTÃO BLOQUEADOS PARA ESTORNO.')
     if active:
