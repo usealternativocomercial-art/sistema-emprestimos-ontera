@@ -596,6 +596,54 @@ def emit_documents(l):
     if l['notes']=='Por parcela': st.info('CONTRATO ANTERIOR: MANTIDO O MODELO ORIGINAL DE NOTAS POR PARCELA.')
     st.download_button('Emitir Nota Promissória',notes(l,p,c,items,l['notes']=='Única'),f"promissorias_{l['id']}.pdf",mime='application/pdf',key=f"nota_{l['id']}")
     signature_panel(l,p,c,items)
+# Search existing clients without changing or duplicating their records.
+def normalized_client_search_name(value):
+    import unicodedata
+    text=unicodedata.normalize('NFKD',str(value or '').casefold())
+    return ' '.join(''.join(ch for ch in text if not unicodedata.combining(ch)).split())
+
+def filter_client_records(people, name='', document='', code=''):
+    import re
+    name_tokens=normalized_client_search_name(name).split()
+    document=str(document or '').strip()
+    code=str(code or '').strip()
+    digits=''
+    if document:
+        if not re.fullmatch(r'[0-9.\-/\s]+',document):
+            raise ValueError('INFORME O CPF/CNPJ COM NÚMEROS, COM OU SEM PONTUAÇÃO.')
+        digits=re.sub(r'[^0-9]','',document)
+        if not digits:
+            raise ValueError('INFORME OS NÚMEROS DO CPF/CNPJ.')
+    if code and not re.fullmatch(r'[0-9]{6}',code):
+        raise ValueError('INFORME O CÓDIGO COMPLETO DO CLIENTE, COM 6 DÍGITOS.')
+    result=[]
+    for person in people:
+        if name_tokens and not all(token in normalized_client_search_name(person.get('name')) for token in name_tokens):
+            continue
+        if digits and re.sub(r'[^0-9]','',str(person.get('tax') or ''))!=digits:
+            continue
+        if code and str(person.get('client_code') or '')!=code:
+            continue
+        result.append(person)
+    return result
+
+def clear_client_search():
+    # Form callback executes before the inputs are recreated on rerun.
+    for key in ('client_search_name','client_search_tax','client_search_code'):
+        st.session_state[key]=''
+
+def client_search_fields():
+    with st.form('client_search_form'):
+        st.markdown('**PESQUISAR CLIENTE**')
+        a,b,c=st.columns([2,1.5,1])
+        name=a.text_input('NOME / RAZÃO SOCIAL',placeholder='NOME COMPLETO OU PARCIAL',key='client_search_name')
+        document=b.text_input('CPF/CNPJ',placeholder='COM OU SEM PONTUAÇÃO',key='client_search_tax')
+        code=c.text_input('CÓDIGO DO CLIENTE',placeholder='6 DÍGITOS',max_chars=6,key='client_search_code')
+        a,b=st.columns(2)
+        a.form_submit_button('PESQUISAR',type='primary')
+        b.form_submit_button('LIMPAR FILTROS',on_click=clear_client_search)
+    return name,document,code
+
 # Edit an existing client in place: the ID and six-digit code never change.
 CLIENT_EDIT_FIELDS=('name','tax','rg','address','phone','email','city','qualification',
                     'credit_limit','income','workplace','guarantee')
@@ -707,7 +755,7 @@ def client_edit_form(person, original):
             st.rerun()
 
 
-st.sidebar.title('Sistema • V3.5.9 WEB')
+st.sidebar.title('Sistema • V3.5.10 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas']
 icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎']
@@ -756,7 +804,22 @@ elif page in ['Clientes','Credores']:
                     save_files(conn,person_id,files)
                 st.session_state.person_revision=st.session_state.get('person_revision',0)+1; st.session_state.person_saved=True; st.rerun()
     st.subheader('Cadastros existentes')
+    if kind=='cliente':
+        client_filters=client_search_fields()
     people=query('SELECT * FROM people WHERE kind=%s ORDER BY name',(kind,))
+    if kind=='cliente':
+        try:
+            people=filter_client_records(people,*client_filters)
+        except ValueError as exc:
+            st.warning(str(exc))
+            people=[]
+        else:
+            st.caption(f'{len(people)} CLIENTE(S) ENCONTRADO(S)')
+            if not people:
+                st.info('NENHUM CLIENTE ENCONTRADO COM OS FILTROS INFORMADOS.')
+        active=st.session_state.get('client_edit') or {}
+        if active and not any(p['id']==active.get('id') for p in people):
+            st.session_state.pop('client_edit',None)
     for person in people:
         with st.expander(f"{person['client_code']} — {person['name']} — {person['tax']}" if kind=='cliente' else f"{person['name']} — {person['tax']}"):
             st.write('**Endereço:**',person['address']); st.write('**Cidade / UF:**',person['city']); st.write('**RG:**',person['rg']); st.write('**Telefone:**',person['phone'] or 'Não informado'); st.write('**E-mail:**',person['email'] or 'Não informado')
