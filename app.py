@@ -103,6 +103,56 @@ with db() as conn:
 
 query("""CREATE TABLE IF NOT EXISTS signature_requests(loan integer PRIMARY KEY REFERENCES loans(id), state text NOT NULL, remote_id text, details jsonb, created_at timestamptz DEFAULT now());""")
 
+# Additive schema shared by WEB and CLASSIC. Existing rows are unchanged.
+RENEG_SCHEMA = """
+CREATE TABLE IF NOT EXISTS renegotiations(
+    new_loan integer PRIMARY KEY REFERENCES loans(id),
+    source_loan integer NOT NULL REFERENCES loans(id),
+    state text NOT NULL DEFAULT 'PENDENTE' CHECK(state IN ('PENDENTE','ATIVADA','REVISAR','CANCELADA')),
+    original_balance numeric(18,2) NOT NULL CHECK(original_balance>0),
+    agreed_total numeric(18,2) NOT NULL CHECK(agreed_total>0),
+    source_snapshot jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    activated_at timestamptz, confirmed_remote_id text, review_reason text,
+    CHECK(new_loan<>source_loan)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS renegotiations_source_open_idx
+ON renegotiations(source_loan) WHERE state<>'CANCELADA';
+CREATE OR REPLACE FUNCTION ontera_guard_renegotiation_payments()
+RETURNS trigger LANGUAGE plpgsql AS $guard$
+DECLARE installment_id bigint;
+        loan_id integer;
+BEGIN
+    IF TG_OP='UPDATE' AND OLD.installment IS DISTINCT FROM NEW.installment THEN
+        RAISE EXCEPTION 'Nao e permitido alterar a parcela de um pagamento';
+    END IF;
+    IF TG_OP='DELETE' THEN installment_id:=OLD.installment;
+    ELSE installment_id:=NEW.installment; END IF;
+    SELECT loan INTO loan_id FROM installments WHERE id=installment_id FOR UPDATE;
+    IF EXISTS (SELECT 1 FROM renegotiations r WHERE
+          (r.source_loan=loan_id AND r.state='ATIVADA') OR
+          (r.new_loan=loan_id AND r.state<>'ATIVADA')) THEN
+        RAISE EXCEPTION 'Parcela bloqueada por renegociacao: atualize ONTERA e consulte o acordo';
+    END IF;
+    IF TG_OP='DELETE' THEN RETURN OLD; END IF;
+    RETURN NEW;
+END;
+$guard$;
+DROP TRIGGER IF EXISTS ontera_guard_renegotiation_payments ON payments;
+CREATE TRIGGER ontera_guard_renegotiation_payments
+BEFORE INSERT OR UPDATE OR DELETE ON payments FOR EACH ROW
+EXECUTE FUNCTION ontera_guard_renegotiation_payments();
+"""
+if not st.session_state.get('_reneg_schema_ready'):
+    try:
+        with db() as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(270603)")
+            conn.execute(RENEG_SCHEMA)
+        st.session_state['_reneg_schema_ready']=True
+    except psycopg.Error:
+        st.error('NÃO FOI POSSÍVEL INICIALIZAR O MÓDULO DE RENEGOCIAÇÃO. CONFIRA AS PERMISSÕES DO BANCO; NENHUMA ALTERAÇÃO FOI CONFIRMADA.')
+        st.stop()
+
 def attachment_inputs(key):
     docs=st.file_uploader('ANEXAR DOCUMENTOS',type=['pdf','png','jpg','jpeg'],accept_multiple_files=True,key=key+'_docs')
     photo=st.file_uploader('ANEXAR SELFIE',type=['png','jpg','jpeg'],key=key+'_photo')
@@ -123,9 +173,9 @@ def save_files(conn,person,files):
         conn.execute('INSERT INTO client_attachments(person,category,filename,mime,content) VALUES (%s,%s,%s,%s,%s)',(person,category,Path(f.name).name,f.type,f.getvalue()))
 def upper_frame(df):
     return df.rename(columns=lambda x:str(x).upper()).map(lambda x:x.upper() if isinstance(x,str) else x.strftime('%d/%m/%Y') if isinstance(x,date) else x)
-VIEW='''SELECT i.*, p.name AS cliente, c.name AS credor, COALESCE(s.paid,0) AS pago, COALESCE(s.charges,0) AS encargos, COALESCE(s.discount,0) AS desconto, i.capital+i.interest-COALESCE(s.paid,0)+COALESCE(s.charges,0)-COALESCE(s.discount,0) AS saldo FROM installments i JOIN loans l ON l.id=i.loan JOIN people p ON p.id=l.client JOIN people c ON c.id=l.creditor LEFT JOIN (SELECT installment,SUM(amount) paid,SUM(charges) charges,SUM(discount) discount FROM payments WHERE NOT reversed GROUP BY installment) s ON s.installment=i.id'''
+VIEW='''SELECT i.*, p.name AS cliente, c.name AS credor, COALESCE(s.paid,0) AS pago, COALESCE(s.charges,0) AS encargos, COALESCE(s.discount,0) AS desconto, i.capital+i.interest-COALESCE(s.paid,0)+COALESCE(s.charges,0)-COALESCE(s.discount,0) AS saldo_original, CASE WHEN old.new_loan IS NOT NULL AND (i.capital+i.interest-COALESCE(s.paid,0)+COALESCE(s.charges,0)-COALESCE(s.discount,0))>0 THEN 0 ELSE i.capital+i.interest-COALESCE(s.paid,0)+COALESCE(s.charges,0)-COALESCE(s.discount,0) END AS saldo, (old.new_loan IS NOT NULL AND (i.capital+i.interest-COALESCE(s.paid,0)+COALESCE(s.charges,0)-COALESCE(s.discount,0))>0) AS renegotiated, (rn.new_loan IS NOT NULL) AS is_agreement FROM installments i JOIN loans l ON l.id=i.loan AND NOT EXISTS (SELECT 1 FROM renegotiations pending WHERE pending.new_loan=l.id AND pending.state<>'ATIVADA') LEFT JOIN renegotiations rn ON rn.new_loan=l.id LEFT JOIN renegotiations old ON old.source_loan=l.id AND old.state='ATIVADA' JOIN people p ON p.id=l.client JOIN people c ON c.id=l.creditor LEFT JOIN (SELECT installment,SUM(amount) paid,SUM(charges) charges,SUM(discount) discount FROM payments WHERE NOT reversed GROUP BY installment) s ON s.installment=i.id'''
 def rows(): return query(VIEW+' ORDER BY i.due,i.id')
-def status(r): return 'Pago' if r['saldo']==0 else 'Vencido' if r['due']<today_br() else 'Parcial' if r['pago'] else 'Em aberto'
+def status(r): return 'Renegociada' if r.get('renegotiated') else 'Pago' if r['saldo']==0 else 'Vencido' if r['due']<today_br() else 'Parcial' if r['pago'] else 'Em aberto'
 def filtrar_parcelas_relatorio(data, situacao, hoje, inicio=None, fim=None):
     # Período opcional e inclusivo, referente ao vencimento (não ao pagamento).
     # Uma única data preenchida limita apenas um lado do intervalo.
@@ -201,6 +251,16 @@ def contract(l,p,c,items,positions=None):
     body=ParagraphStyle('body',fontName='Helvetica',fontSize=11,leading=15,spaceAfter=7)
     title=ParagraphStyle('title',parent=body,fontName='Helvetica-Bold',fontSize=14,leading=18,alignment=1,spaceAfter=18)
     story.append(Paragraph(f'Contrato nº {l["id"]}',body))
+    if agreement:=l.get('_renegotiation'):
+        origin=agreement['source_loan']; amount=agreement['original_balance']; agreed=agreement['agreed_total']
+        numbers=', '.join(str(x['number']) for x in agreement['source_snapshot'])
+        text=(f"RENEGOCIAÇÃO DO CONTRATO Nº {origin}. Saldo em aberto na elaboração: R$ {money(amount)}. "
+              f"Parcelas originárias abrangidas: {numbers}. Valor total do novo acordo: R$ {money(agreed)}. "
+              "Não há nova liberação de dinheiro. Com a assinatura de todas as partes e testemunhas, "
+              "o cronograma deste instrumento substitui o saldo das parcelas originárias indicadas. "
+              "Os pagamentos anteriormente realizados são preservados; os títulos relativos ao saldo substituído "
+              "não serão cobrados em duplicidade. Alteração do saldo antes da assinatura exige conferência e regularização do acordo.")
+        story.append(Paragraph(escape(text),body))
     paragraphs=[line.strip() for p in doc.paragraphs for line in p.text.splitlines() if line.strip()]
     i=0; signature_index=0
     while i<len(paragraphs):
@@ -226,6 +286,8 @@ def notes(l,p,c,items,unique,positions=None):
         if j: story.append(PageBreak())
         v=sum(x['capital']+x['interest'] for x in g); due=min(x['due'] for x in g)
         content=[Paragraph('NOTA PROMISSÓRIA',heading),Spacer(1,10),Table([[para(f'Nº {l["id"]}/{j+1:03d}'),para(f'Vencimento: {due:%d/%m/%Y}'),para(f'R$ {money(v)}')]],colWidths=[130,190,175],style=TableStyle([('GRID',(0,0),(-1,-1),0.7,colors.black),('VALIGN',(0,0),(-1,-1),'MIDDLE'),('TOPPADDING',(0,0),(-1,-1),8)])),Spacer(1,16),para(f'No dia {due:%d/%m/%Y}, pagarei por esta única via de NOTA PROMISSÓRIA a {c["name"]}, CPF/CNPJ {c["tax"]}, ou à sua ordem, a quantia de R$ {money(v)} ({ext(v)}), em moeda corrente nacional.'),para(f'Praça de pagamento: {c["city"]}'),para(f'Emitente: {p["name"]}'),para(f'CPF/CNPJ: {p["tax"]}'),para(f'Endereço: {p["address"]}'),para(f'Local e data de emissão: {p["city"]}, {l["issued"]:%d/%m/%Y}'),KeepTogether([SignatureSpace(90,0,positions),Table([['']],colWidths=[430],rowHeights=[1],hAlign='LEFT',style=TableStyle([('LINEBELOW',(0,0),(-1,-1),0.8,colors.black)])),para('Assinatura do emitente')])]
+        if agreement:=l.get('_renegotiation'):
+            content.insert(3,para(f"NOTA PROMISSÓRIA REFERENTE AO ACORDO DE RENEGOCIAÇÃO DO CONTRATO Nº {agreement['source_loan']}. MESMA DÍVIDA, SEM COBRANÇA EM DUPLICIDADE."))
         story.extend(content)
     SimpleDocTemplate(out,pagesize=A4,leftMargin=50,rightMargin=50,topMargin=55,bottomMargin=45).build(story)
     return out.getvalue()
@@ -324,6 +386,13 @@ def signature_panel(l,p,c,items):
     if not confirmed or not valid or len(set(names))!=4:
         st.error('Confirme o envio, informe quatro nomes distintos e o contato do cliente quando exigido pelo canal.'); return
     with db() as conn:
+        if l.get('_renegotiation'):
+            agreement=conn.execute('SELECT * FROM renegotiations WHERE new_loan=%s FOR UPDATE',(lid,)).fetchone()
+            if not agreement or agreement['state']!='PENDENTE':
+                st.error('ACORDO NÃO DISPONÍVEL PARA ENVIO.'); return
+            if locked_source_snapshot(conn,agreement['source_loan'])!=agreement['source_snapshot']:
+                conn.execute("UPDATE renegotiations SET state='REVISAR',review_reason=%s WHERE new_loan=%s",('SALDO ORIGINAL ALTERADO ANTES DO ENVIO. CANCELE A PROPOSTA E CRIE OUTRA.',lid))
+                st.error('SALDO ORIGINAL ALTERADO. PROPOSTA NÃO ENVIADA.'); return
         reserved=conn.execute("INSERT INTO signature_requests(loan,state) VALUES(%s,'ENVIANDO') ON CONFLICT DO NOTHING RETURNING loan",(lid,)).fetchone()
     if not reserved: st.warning('Solicitação já registrada.'); return
     mutation='mutation($document: DocumentInput!, $signers: [SignerInput!]!, $file: Upload!) { createDocument(document:$document, signers:$signers, file:$file) { id name signatures { public_id name email action { name } link { short_link } } } }'
@@ -487,7 +556,16 @@ def sync_signature_entries(entries):
             meta['last_checked']=time.time()
             document=dict(document,_ontera=meta)
             state=document_signature_state(document['signatures'])
-            saved=query('UPDATE signature_requests SET state=%s,details=%s WHERE loan=%s AND remote_id=%s RETURNING loan',
+            if entry.get('agreement_state')=='PENDENTE':
+                with db() as conn:
+                    saved=conn.execute('UPDATE signature_requests SET state=%s,details=%s WHERE loan=%s AND remote_id=%s RETURNING loan',
+                        (state,Jsonb(document),entry['loan'],entry['remote_id'])).fetchone()
+                    if saved and state=='ASSINADO':
+                        agreement_state=activate_agreement(conn,entry['loan'],entry['remote_id'],bool(debtor and individual_signature_state(debtor)=='CONCLUIDA'))
+                    else: agreement_state=entry.get('agreement_state')
+                entry['agreement_state']=agreement_state
+            else:
+                saved=query('UPDATE signature_requests SET state=%s,details=%s WHERE loan=%s AND remote_id=%s RETURNING loan',
                         (state,Jsonb(document),entry['loan'],entry['remote_id']))
             if not saved: continue
             entry['details']=document;entry['state']=state
@@ -509,10 +587,10 @@ def signatures_page():
     import time
     st.title('ASSINATURAS')
     entries=query('''SELECT sr.*, p.name AS debtor_name, p.email AS debtor_email,
-                    p.phone AS debtor_phone, c.name AS creditor_name
+                    p.phone AS debtor_phone, c.name AS creditor_name, rn.state AS agreement_state
                     FROM signature_requests sr LEFT JOIN loans l ON l.id=sr.loan
                     LEFT JOIN people p ON p.id=l.client LEFT JOIN people c ON c.id=l.creditor
-                    ORDER BY sr.created_at DESC''')
+                    LEFT JOIN renegotiations rn ON rn.new_loan=l.id ORDER BY sr.created_at DESC''')
     if not entries: st.info('Nenhuma solicitação registrada.'); return
     token=bool(config('AUTENTIQUE_API_TOKEN'))
     attempts=st.session_state.setdefault('ontera_signature_attempts',{})
@@ -520,7 +598,7 @@ def signatures_page():
     if token:
         st.caption('ATUALIZAÇÃO AUTOMÁTICA AO ABRIR A ABA E A CADA 3 MINUTOS, EM LOTES DE ATÉ 10 CONTRATOS. OS DADOS SÃO CONFIRMADOS NO AUTENTIQUE.')
         due=[entry for entry in entries if entry['remote_id']
-             and (entry['state']!='ASSINADO' or not signature_last_checked(entry))
+             and (entry['state']!='ASSINADO' or not signature_last_checked(entry) or entry.get('agreement_state')=='PENDENTE')
              and now-max(signature_last_checked(entry),attempts.get(str(entry['remote_id']),0))>=SIGNATURE_REFRESH_SECONDS]
         due.sort(key=lambda e:max(signature_last_checked(e),attempts.get(str(e['remote_id']),0)))
         if due:
@@ -541,6 +619,7 @@ def signatures_page():
         with st.expander(f"CONTRATO {lid} — {(entry['debtor_name'] or 'CLIENTE NÃO LOCALIZADO').upper()} — CLIENTE: {title_status}"):
             st.write('PROTOCOLO:',remote or 'NÃO CONFIRMADO')
             st.write('SITUAÇÃO DO DOCUMENTO:',entry['state'])
+            if entry.get('agreement_state'): st.write('RENEGOCIAÇÃO:',RENEG_LABELS[entry['agreement_state']])
             if not remote:
                 st.warning('Confira o painel Autentique. Reenvio automático bloqueado.'); continue
             if st.button('ATUALIZAR SITUAÇÃO',key=f'refresh_sig_{lid}',disabled=not token):
@@ -582,6 +661,16 @@ def signatures_page():
             st.link_button(f'PAINEL AUTENTIQUE — {lid}','https://painel.autentique.com.br/')
 
 def emit_documents(l):
+    if l.get('replacement_id'):
+        st.info(f"CONTRATO RENEGOCIADO PELO ACORDO {l['replacement_id']}. NOVA EMISSÃO BLOQUEADA PARA EVITAR COBRANÇA DUPLICADA."); return
+    l=dict(l)
+    if not l.get('_renegotiation') and l.get('agreement_state'):
+        l['_renegotiation']=stored_agreement_context(l)
+    if l.get('_renegotiation'):
+        state=l['_renegotiation']['state']
+        if state!='PENDENTE':
+            st.info('ACORDO '+RENEG_LABELS[state]+'. CONSULTE OS DOCUMENTOS ENVIADOS NA ABA ASSINATURAS.'); return
+        st.caption('DOCUMENTOS DA RENEGOCIAÇÃO — AGUARDANDO ASSINATURAS.')
     p=query('SELECT * FROM people WHERE id=%s',(l['client'],))[0]
     c=query('SELECT * FROM people WHERE id=%s',(l['creditor'],))[0]
     items=query('SELECT * FROM installments WHERE loan=%s ORDER BY number',(l['id'],))
@@ -596,6 +685,202 @@ def emit_documents(l):
     if l['notes']=='Por parcela': st.info('CONTRATO ANTERIOR: MANTIDO O MODELO ORIGINAL DE NOTAS POR PARCELA.')
     st.download_button('Emitir Nota Promissória',notes(l,p,c,items,l['notes']=='Única'),f"promissorias_{l['id']}.pdf",mime='application/pdf',key=f"nota_{l['id']}")
     signature_panel(l,p,c,items)
+# Agreements use real loan IDs but are not financial receivables until activated.
+# The original installments and all cash payments remain in their tables.
+RENEG_LABELS={'PENDENTE':'AGUARDANDO ASSINATURAS','ATIVADA':'ATIVADA',
+              'REVISAR':'CONFERÊNCIA NECESSÁRIA','CANCELADA':'CANCELADA'}
+AGREEMENT_FIELDS="""rn.state AS agreement_state, rn.source_loan, rn.original_balance,
+    rn.agreed_total, rn.source_snapshot, rn.review_reason, old.new_loan AS replacement_id,
+    old.agreed_total AS replacement_total, old.original_balance AS replacement_balance"""
+AGREEMENT_JOINS=""" LEFT JOIN renegotiations rn ON rn.new_loan=l.id
+    LEFT JOIN renegotiations old ON old.source_loan=l.id AND old.state='ATIVADA' """
+
+def agreement_snapshot(data):
+    return [{'id':int(x['id']),'number':int(x['number']),'due':x['due'].isoformat(),
+             'saldo':str(dec(x['saldo'])),'pago':str(dec(x['pago'])),
+             'encargos':str(dec(x['encargos'])),'desconto':str(dec(x['desconto']))}
+            for x in sorted(data,key=lambda x:x['id']) if x['saldo']>0]
+
+def stored_agreement_context(l):
+    if l.get('source_loan') is None: return None
+    return {'source_loan':l['source_loan'],'new_loan':l['id'],'state':l['agreement_state'],
+            'original_balance':l['original_balance'],'agreed_total':l['agreed_total'],
+            'source_snapshot':l['source_snapshot'],'review_reason':l.get('review_reason')}
+
+def locked_source_snapshot(conn,source):
+    # Same row lock used by payment processing; a payment or reversal cannot
+    # slip between the snapshot check and activation.
+    conn.execute('SELECT id FROM installments WHERE loan=%s ORDER BY id FOR UPDATE',(source,))
+    return agreement_snapshot(conn.execute(VIEW+' WHERE i.loan=%s ORDER BY i.number',(source,)).fetchall())
+
+def agreement_plan(source_balance, target, issued, rows):
+    target=dec(target); base=min(dec(source_balance),target)
+    if target<=0 or base<=0: raise ValueError('INFORME O TOTAL POSITIVO DO ACORDO.')
+    if not rows or any(d is None or d<issued or v<=0 for _,d,v in rows):
+        raise ValueError('TODAS AS PARCELAS PRECISAM TER VALOR POSITIVO E VENCIMENTO A PARTIR DA EMISSÃO.')
+    if sum(v for _,_,v in rows)!=target: raise ValueError('A SOMA DAS PARCELAS DEVE SER IGUAL AO TOTAL DO ACORDO.')
+    allocated=cumulative=Decimal(0); plan=[]
+    for i,d,v in rows:
+        cumulative+=v
+        new_allocated=dec(base*cumulative/target)
+        capital=new_allocated-allocated; allocated=new_allocated
+        plan.append((i,d,capital,v-capital))
+    return base,plan
+
+def create_agreement(source, expected, target, issued, rows):
+    from psycopg.types.json import Jsonb
+    with db() as conn:
+        original=conn.execute('SELECT * FROM loans WHERE id=%s FOR UPDATE',(source,)).fetchone()
+        if not original: raise ValueError('CONTRATO ORIGINAL NÃO LOCALIZADO.')
+        incoming=conn.execute('SELECT state FROM renegotiations WHERE new_loan=%s',(source,)).fetchone()
+        if incoming and incoming['state']!='ATIVADA': raise ValueError('ESTE ACORDO AINDA NÃO ESTÁ ATIVO.')
+        if conn.execute("SELECT new_loan FROM renegotiations WHERE source_loan=%s AND state<>'CANCELADA'",(source,)).fetchone():
+            raise ValueError('JÁ EXISTE UMA RENEGOCIAÇÃO PARA ESTE CONTRATO.')
+        current=locked_source_snapshot(conn,source)
+        if not current or current!=expected: raise ValueError('SALDO ORIGINAL ALTERADO. ATUALIZE A CONSULTA E REFAÇA A PROPOSTA.')
+        saldo=sum(Decimal(x['saldo']) for x in current)
+        base,plan=agreement_plan(saldo,target,issued,rows)
+        target=dec(target)
+        code=secrets.randbelow(900000)+100000
+        while conn.execute('SELECT id FROM loans WHERE id=%s',(code,)).fetchone(): code=secrets.randbelow(900000)+100000
+        rate=dec((target-base)*100/base)
+        conn.execute('INSERT INTO loans(id,client,creditor,principal,rate,method,frequency,issued,notes,penalty,mora) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)',
+                     (code,original['client'],original['creditor'],base,rate,'Renegociação','Personalizada',issued,'Única',original['penalty'] or 0,original['mora'] or 0))
+        conn.execute('INSERT INTO renegotiations(new_loan,source_loan,original_balance,agreed_total,source_snapshot) VALUES(%s,%s,%s,%s,%s)',
+                     (code,source,saldo,target,Jsonb(current)))
+        for i,d,a,b in plan:
+            conn.execute('INSERT INTO installments(loan,number,due,capital,interest) VALUES (%s,%s,%s,%s,%s)',(code,i,d,a,b))
+    return code
+
+def activate_agreement(conn, lid, remote_id, debtor_confirmed):
+    """Only called inside the same transaction as confirmed Autentique status."""
+    agreement=conn.execute('SELECT * FROM renegotiations WHERE new_loan=%s FOR UPDATE',(lid,)).fetchone()
+    if not agreement or agreement['state']!='PENDENTE': return agreement['state'] if agreement else None
+    reason=None
+    if not debtor_confirmed:
+        reason='NÃO FOI POSSÍVEL CONFIRMAR O SIGNATÁRIO DEVEDOR. CONFIRA O AUTENTIQUE.'
+    elif locked_source_snapshot(conn,agreement['source_loan'])!=agreement['source_snapshot']:
+        reason='O SALDO ORIGINAL FOI ALTERADO APÓS A PROPOSTA. NÃO HOUVE BAIXA NEM ATIVAÇÃO AUTOMÁTICA.'
+    if reason:
+        conn.execute("UPDATE renegotiations SET state='REVISAR',review_reason=%s WHERE new_loan=%s",(reason,lid))
+        return 'REVISAR'
+    conn.execute("UPDATE renegotiations SET state='ATIVADA',activated_at=now(),confirmed_remote_id=%s WHERE new_loan=%s AND state='PENDENTE'",(remote_id,lid))
+    return 'ATIVADA'
+
+def cancel_draft_agreement(lid):
+    with db() as conn:
+        row=conn.execute('SELECT * FROM renegotiations WHERE new_loan=%s FOR UPDATE',(lid,)).fetchone()
+        if not row or row['state'] not in ('PENDENTE','REVISAR'):
+            raise ValueError('PROPOSTA NÃO DISPONÍVEL PARA CANCELAMENTO.')
+        if conn.execute('SELECT loan FROM signature_requests WHERE loan=%s',(lid,)).fetchone():
+            raise ValueError('ACORDO JÁ ENVIADO OU COM ENVIO RESERVADO. CONFIRA O AUTENTIQUE ANTES DE QUALQUER CANCELAMENTO.')
+        conn.execute("UPDATE renegotiations SET state='CANCELADA' WHERE new_loan=%s",(lid,))
+
+def refresh_pending_agreements():
+    import time
+    if not config('AUTENTIQUE_API_TOKEN'): return
+    # Check only agreements not yet activated. No mutation or resend to Autentique.
+    entries=query("""SELECT sr.*,p.name AS debtor_name,p.email AS debtor_email,p.phone AS debtor_phone,
+        c.name AS creditor_name,rn.state AS agreement_state FROM renegotiations rn
+        JOIN signature_requests sr ON sr.loan=rn.new_loan JOIN loans l ON l.id=sr.loan
+        JOIN people p ON p.id=l.client JOIN people c ON c.id=l.creditor
+        WHERE rn.state='PENDENTE' AND sr.remote_id IS NOT NULL ORDER BY sr.created_at""")
+    attempts=st.session_state.setdefault('ontera_signature_attempts',{})
+    now=time.time()
+    due=[e for e in entries if e.get('agreement_state')=='PENDENTE' and e.get('remote_id') and now-max(signature_last_checked(e),attempts.get(str(e['remote_id']),0))>=SIGNATURE_REFRESH_SECONDS]
+    due.sort(key=lambda e:max(signature_last_checked(e),attempts.get(str(e['remote_id']),0)))
+    if due:
+        due=due[:SIGNATURE_REFRESH_BATCH]
+        for e in due: attempts[str(e['remote_id'])]=now
+        sync_signature_entries(due)
+
+@st.fragment(run_every=SIGNATURE_REFRESH_SECONDS)
+def renegotiations_page():
+    st.title('RENEGOCIAÇÃO DE DÍVIDAS')
+    refresh_pending_agreements()
+    if notice:=st.session_state.pop('reneg_notice',None): st.success(notice)
+    st.caption('O SALDO ORIGINAL PERMANECE EM ABERTO ATÉ A CONFIRMAÇÃO DE TODAS AS ASSINATURAS. A ATIVAÇÃO NÃO É RECEBIMENTO EM CAIXA. CONSULTA AUTOMÁTICA A CADA 3 MINUTOS NESTA ABA.')
+    term=st.text_input('CPF/CNPJ DO DEVEDOR',key='reneg_tax',placeholder='COM OU SEM PONTUAÇÃO').strip()
+    digits=''.join(ch for ch in term if ch.isdigit())
+    if len(digits) not in (11,14) or any(not(ch.isdigit() or ch in '.-/ ') for ch in term):
+        st.info('INFORME O CPF OU CNPJ COMPLETO DO CLIENTE.'); return
+    data=query(VIEW+" WHERE regexp_replace(p.tax, '[^0-9]', '', 'g')=%s ORDER BY i.due,i.id",(digits,))
+    debts=[x for x in data if x['saldo']>0]
+    agreements=query("""SELECT rn.*,p.name AS cliente,sr.state AS signature_state,sr.remote_id,
+        l.issued FROM renegotiations rn JOIN loans l ON l.id=rn.new_loan JOIN people p ON p.id=l.client
+        LEFT JOIN signature_requests sr ON sr.loan=l.id
+        WHERE regexp_replace(p.tax,'[^0-9]','','g')=%s ORDER BY rn.created_at DESC""",(digits,))
+    if agreements:
+        st.subheader('ACORDOS REGISTRADOS')
+        st.dataframe(pd.DataFrame([{'ORIGINAL':x['source_loan'],'NOVO ACORDO':x['new_loan'],'SALDO ORIGINAL':money(x['original_balance']),
+          'TOTAL DO ACORDO':money(x['agreed_total']),'SITUAÇÃO':RENEG_LABELS[x['state']], 'ASSINATURAS':x.get('signature_state') or 'NÃO ENVIADO'} for x in agreements]),hide_index=True)
+        selected=st.selectbox('CONSULTAR ACORDO',agreements,index=None,format_func=lambda x:f"{x['new_loan']} — {RENEG_LABELS[x['state']]}",key='reneg_existing')
+        if selected:
+            lid=selected['new_loan']
+            if selected.get('review_reason'): st.warning(selected['review_reason'])
+            if selected.get('signature_state')=='RECUSADO':
+                st.warning('ASSINATURA RECUSADA. O SALDO ORIGINAL CONTINUA EM ABERTO. CONFIRA O DOCUMENTO NO AUTENTIQUE ANTES DE NOVA NEGOCIAÇÃO.')
+            if selected['state']=='PENDENTE' and selected.get('remote_id') and st.button('ATUALIZAR ASSINATURAS',key=f'reneg_refresh_{lid}'):
+                entries=query("""SELECT sr.*,p.name AS debtor_name,p.email AS debtor_email,p.phone AS debtor_phone,
+                    c.name AS creditor_name,rn.state AS agreement_state FROM renegotiations rn JOIN signature_requests sr ON sr.loan=rn.new_loan
+                    JOIN loans l ON l.id=sr.loan JOIN people p ON p.id=l.client JOIN people c ON c.id=l.creditor WHERE rn.new_loan=%s""",(lid,))
+                ok,failed=sync_signature_entries(entries)
+                if ok: st.rerun()
+                else: st.error('NÃO FOI POSSÍVEL CONFIRMAR A SITUAÇÃO NO AUTENTIQUE.')
+            if selected['state']=='PENDENTE' and not selected.get('signature_state'):
+                l=query('SELECT * FROM loans WHERE id=%s',(lid,))[0]
+                l['_renegotiation']=selected
+                emit_documents(l)
+            elif selected['state']=='PENDENTE':
+                st.info('CONSULTE AS ASSINATURAS E OS LINKS NA ABA ASSINATURAS.')
+            if selected['state'] in ('PENDENTE','REVISAR') and not selected.get('signature_state'):
+                if st.checkbox('CONFIRMO CANCELAR A PROPOSTA NÃO ENVIADA',key=f'reneg_cancel_confirm_{lid}') and st.button('CANCELAR PROPOSTA',key=f'reneg_cancel_{lid}'):
+                    try: cancel_draft_agreement(lid)
+                    except ValueError as exc: st.error(str(exc))
+                    else: st.rerun()
+            elif selected['state']=='REVISAR':
+                st.error('ACORDO ENVIADO: CONFERIR A SITUAÇÃO NO AUTENTIQUE E REGULARIZAR ANTES DE SUBSTITUIR A DÍVIDA.')
+    open_source={x['source_loan'] for x in agreements if x['state']!='CANCELADA'}
+    eligible=sorted({x['loan'] for x in debts if x['loan'] not in open_source})
+    st.subheader('NOVO ACORDO')
+    if not eligible: st.info('NENHUM CONTRATO COM SALDO DISPONÍVEL PARA NOVA RENEGOCIAÇÃO.'); return
+    source=st.selectbox('CONTRATO ORIGINAL',eligible,index=None,format_func=lambda lid:f"{lid} — {next(x['cliente'] for x in debts if x['loan']==lid)} — R$ {money(sum(x['saldo'] for x in debts if x['loan']==lid))}",key='reneg_source')
+    if source is None: return
+    origin=[x for x in debts if x['loan']==source]
+    snapshot=agreement_snapshot(origin)
+    saldo=sum(x['saldo'] for x in origin)
+    st.metric('SALDO ORIGINAL EM ABERTO','R$ '+money(saldo))
+    st.dataframe(pd.DataFrame([{'PARCELA':x['number'],'VENCIMENTO':x['due'].strftime('%d/%m/%Y'),'SALDO (R$)':float(x['saldo'])} for x in origin]),hide_index=True)
+    revision=st.session_state.get('reneg_revision',0); key=f'reneg_{source}_{revision}'
+    a,b,c=st.columns(3)
+    target=a.number_input('TOTAL DO NOVO ACORDO (R$)',min_value=0.01,value=float(saldo),step=0.01,format='%.2f',key=key+'_total')
+    n=b.number_input('QUANTIDADE DE PARCELAS',min_value=1,max_value=360,value=1,step=1,key=key+'_count')
+    issued=c.date_input('DATA DE EMISSÃO',value=today_br(),format='DD/MM/YYYY',key=key+'_issued')
+    delta=dec(target)-saldo
+    st.write('ACRÉSCIMO PACTUADO: R$ '+money(max(delta,Decimal(0)))+' | DESCONTO PACTUADO: R$ '+money(max(-delta,Decimal(0))))
+    proposed=[]
+    for i in range(1,n+1):
+        a,b,c=st.columns([1,3,3])
+        a.write(f'PARCELA {i:02d}')
+        due=b.date_input('VENCIMENTO',value=None,format='DD/MM/YYYY',key=f'{key}_due_{i}')
+        val=c.number_input('VALOR (R$)',min_value=0.0,value=None,step=0.01,format='%.2f',key=f'{key}_value_{i}')
+        proposed.append((i,due,dec(val or 0)))
+    st.write('SOMA DAS PARCELAS: R$ '+money(sum(x[2] for x in proposed)))
+    error=None
+    try: agreement_plan(saldo,target,issued,proposed)
+    except ValueError as exc: error=str(exc)
+    if error: st.caption(error)
+    confirmed=st.checkbox('CONFIRMO O SALDO ORIGINAL, O CRONOGRAMA E QUE NÃO HÁ NOVA LIBERAÇÃO DE DINHEIRO.',key=key+'_confirm')
+    if st.button('CRIAR ACORDO PARA ASSINATURA',disabled=bool(error) or not confirmed,key=key+'_save',type='primary'):
+        try:
+            code=create_agreement(source,snapshot,target,issued,proposed)
+        except ValueError as exc: st.error(str(exc))
+        except psycopg.Error: st.error('ACORDO NÃO CONFIRMADO. ATUALIZE A CONSULTA ANTES DE TENTAR NOVAMENTE.')
+        else:
+            st.session_state['reneg_notice']=f'ACORDO {code} REGISTRADO. CONSULTE-O ACIMA PARA EMITIR E ENVIAR O PDF.'
+            st.session_state['reneg_revision']=revision+1
+            st.rerun()
+
 # Search existing clients without changing or duplicating their records.
 def normalized_client_search_name(value):
     import unicodedata
@@ -755,10 +1040,10 @@ def client_edit_form(person, original):
             st.rerun()
 
 
-st.sidebar.title('Sistema • V3.5.11 WEB')
+st.sidebar.title('Sistema • V3.6.0 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
-pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas']
-icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎']
+pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas','Renegociações']
+icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎','↔']
 if 'nav_page' not in st.session_state: st.session_state.nav_page=pages[0]
 for label,icon in zip(pages,icons):
     if st.sidebar.button(icon+'  '+label.upper(),key='nav_'+label,type='primary' if st.session_state.nav_page==label else 'secondary',use_container_width=True):
@@ -773,9 +1058,10 @@ for label,icon in zip(pages,icons):
         st.session_state.nav_page=label; st.rerun()
 page=st.session_state.nav_page
 if st.sidebar.button('Sair'): st.session_state.clear(); st.rerun()
+if page not in ('Assinaturas','Renegociações'): refresh_pending_agreements()
 if page=='Dashboard':
     st.title('Dashboard financeiro'); data=rows(); cols=st.columns(4)
-    for col,label,val in zip(cols,['Capital emprestado','Recebido','Saldo a receber','Vencido'],[sum(x['capital'] for x in data),sum(x['pago'] for x in data),sum(x['saldo'] for x in data),sum(x['saldo'] for x in data if x['due']<today_br())]): col.metric(label,'R$ '+money(val))
+    for col,label,val in zip(cols,['Capital emprestado','Recebido','Saldo a receber','Vencido'],[sum(x['capital'] for x in data if not x.get('is_agreement')),sum(x['pago'] for x in data),sum(x['saldo'] for x in data),sum(x['saldo'] for x in data if x['due']<today_br())]): col.metric(label,'R$ '+money(val))
     st.metric('Juros contratuais projetados (brutos)','R$ '+money(sum(x['interest'] for x in data)))
     if data: st.dataframe(upper_frame(pd.DataFrame([dict(x,situacao=status(x)) for x in data])),hide_index=True)
 elif page in ['Clientes','Credores']:
@@ -966,17 +1252,24 @@ elif page=='Consultar contratos':
     digits=''.join(filter(str.isdigit,term))
     if not term: st.info('Informe o CPF completo para consultar os contratos.'); st.stop()
     if len(digits)!=11 or any(not (ch.isdigit() or ch in '.- ') for ch in term): st.warning('Informe um CPF com 11 dígitos.'); st.stop()
-    ls=query("SELECT l.*, p.name AS cliente,p.tax AS cpf,c.name AS credor FROM loans l JOIN people p ON p.id=l.client JOIN people c ON c.id=l.creditor WHERE regexp_replace(p.tax, '[^0-9]', '', 'g')=%s ORDER BY l.issued DESC,l.id DESC",(digits,))
+    ls=query("SELECT l.*, p.name AS cliente,p.tax AS cpf,c.name AS credor, "+AGREEMENT_FIELDS+" FROM loans l JOIN people p ON p.id=l.client JOIN people c ON c.id=l.creditor "+AGREEMENT_JOINS+" WHERE regexp_replace(p.tax, '[^0-9]', '', 'g')=%s ORDER BY l.issued DESC,l.id DESC",(digits,))
     st.caption(f'{len(ls)} contrato(s) encontrado(s)')
     for l in ls:
         selected=l['id']
         with st.expander(f"Contrato {selected} — {l['cliente']} — {l['issued'].strftime('%d/%m/%Y')}",expanded=len(ls)==1):
             st.write('**Credor:**',l['credor'])
             data=query(VIEW+' WHERE i.loan=%s ORDER BY i.number',(selected,))
+            if l.get('agreement_state') and l['agreement_state']!='ATIVADA':
+                st.info(f"ACORDO DO CONTRATO {l['source_loan']} — {RENEG_LABELS[l['agreement_state']]} — NÃO COMPÕE O SALDO EM ABERTO.")
+                data=[dict(x,pago=Decimal(0),saldo=Decimal(0)) for x in query('SELECT * FROM installments WHERE loan=%s ORDER BY number',(selected,))]
+            if l.get('replacement_id'): st.info(f"CONTRATO RENEGOCIADO — NOVO ACORDO {l['replacement_id']}")
             cols=st.columns(3)
             for col,label,val in zip(cols,['Valor contratado','Recebido','Saldo a receber'],[sum(x['capital']+x['interest'] for x in data),sum(x['pago'] for x in data),sum(x['saldo'] for x in data)]): col.metric(label,'R$ '+money(val))
-            st.dataframe(pd.DataFrame([{'Parcela':x['number'],'Vencimento':x['due'].strftime('%d/%m/%Y'),'Valor':'R$ '+money(x['capital']+x['interest']),'Saldo':'R$ '+money(x['saldo']),'Situação':status(x)} for x in data]),hide_index=True)
+            st.dataframe(pd.DataFrame([{'Parcela':x['number'],'Vencimento':x['due'].strftime('%d/%m/%Y'),'Valor':'R$ '+money(x['capital']+x['interest']),'Saldo':'R$ '+money(x['saldo']),'Situação':RENEG_LABELS[l['agreement_state']] if l.get('agreement_state') and l['agreement_state']!='ATIVADA' else status(x)} for x in data]),hide_index=True)
             emit_documents(l)
+            if l.get('agreement_state') or l.get('replacement_id'):
+                st.caption('CONTRATOS VINCULADOS A RENEGOCIAÇÃO NÃO PODEM SER EXCLUÍDOS. CONSULTE O HISTÓRICO NO MÓDULO RENEGOCIAÇÕES.')
+                continue
             st.warning('A EXCLUSÃO REMOVE DEFINITIVAMENTE OS REGISTROS LOCAIS DO CONTRATO, INCLUSIVE PAGAMENTOS, ESTORNOS E ASSINATURAS. NÃO CANCELA DOCUMENTOS NO AUTENTIQUE. PRESERVE OS REGISTROS DE GUARDA OBRIGATÓRIA.')
             if st.checkbox('CONFIRMO A EXCLUSÃO DEFINITIVA',key=f'confirm_loan_{selected}'):
                 if st.button('EXCLUIR CONTRATO',key=f'delete_loan_{selected}'):
@@ -984,6 +1277,8 @@ elif page=='Consultar contratos':
                         with st.spinner('⌛ EXCLUINDO CONTRATO...'):
                             with db() as conn:
                                 conn.execute('SELECT id FROM loans WHERE id=%s FOR UPDATE',(selected,))
+                                if conn.execute('SELECT new_loan FROM renegotiations WHERE source_loan=%s OR new_loan=%s LIMIT 1',(selected,selected)).fetchone():
+                                    st.error('CONTRATO VINCULADO A RENEGOCIAÇÃO. EXCLUSÃO BLOQUEADA.'); st.stop()
                                 sig=conn.execute('SELECT state FROM signature_requests WHERE loan=%s FOR UPDATE',(selected,)).fetchone()
                                 if sig and sig['state']=='ENVIANDO':
                                     st.warning('AGUARDE A CONCLUSÃO DO ENVIO AO AUTENTIQUE ANTES DE EXCLUIR.'); st.stop()
@@ -998,6 +1293,8 @@ elif page=='Consultar contratos':
                     st.session_state['deleted_contract_notice']=True
                     st.rerun()
     if not ls: st.info('Nenhum contrato encontrado para este CPF.')
+elif page=='Renegociações':
+    renegotiations_page()
 elif page=='Assinaturas':
     signatures_page()
 elif page=='Financeiro':
@@ -1046,11 +1343,15 @@ elif page=='Financeiro':
                     st.session_state['payment_saved']=True
                     st.session_state['pay_revision']=st.session_state.get('pay_revision',0)+1
                     st.rerun()
-    payments=query("SELECT pay.* FROM payments pay JOIN installments i ON i.id=pay.installment JOIN loans l ON l.id=i.loan JOIN people p ON p.id=l.client WHERE regexp_replace(p.tax, '[^0-9]', '', 'g')=%s ORDER BY pay.id DESC",(digits,)); st.subheader('Histórico'); st.dataframe(upper_frame(pd.DataFrame([{'PAGAMENTO':x['id'],'DATA':x['paid'],'VALOR':x['amount'],'ENCARGOS':x['charges'],'DESCONTO':x['discount'],'OBSERVAÇÃO':x['memo'],'ESTORNADO':'SIM' if x['reversed'] else 'NÃO'} for x in payments])),hide_index=True)
-    active=[x for x in payments if not x['reversed']]
+    payments=query("SELECT pay.*,i.loan, EXISTS(SELECT 1 FROM renegotiations rr WHERE rr.source_loan=i.loan AND rr.state='ATIVADA') AS locked_by_agreement FROM payments pay JOIN installments i ON i.id=pay.installment JOIN loans l ON l.id=i.loan JOIN people p ON p.id=l.client WHERE regexp_replace(p.tax, '[^0-9]', '', 'g')=%s ORDER BY pay.id DESC",(digits,)); st.subheader('Histórico'); st.dataframe(upper_frame(pd.DataFrame([{'PAGAMENTO':x['id'],'DATA':x['paid'],'VALOR':x['amount'],'ENCARGOS':x['charges'],'DESCONTO':x['discount'],'OBSERVAÇÃO':x['memo'],'ESTORNADO':'SIM' if x['reversed'] else 'NÃO'} for x in payments])),hide_index=True)
+    active=[x for x in payments if not x['reversed'] and not x.get('locked_by_agreement')]
+    if any(x.get('locked_by_agreement') for x in payments): st.caption('PAGAMENTOS DE CONTRATOS JÁ RENEGOCIADOS PERMANECEM NO HISTÓRICO E ESTÃO BLOQUEADOS PARA ESTORNO.')
     if active:
         x=st.selectbox('Pagamento para estornar',active,format_func=lambda x:f"#{x['id']} - R$ {money(x['amount'])}")
-        if st.checkbox('Confirmo o estorno') and st.button('Estornar'): query('UPDATE payments SET reversed=true WHERE id=%s',(x['id'],)); st.rerun()
+        if st.checkbox('Confirmo o estorno') and st.button('Estornar'):
+                try: query('UPDATE payments SET reversed=true WHERE id=%s',(x['id'],))
+                except psycopg.Error: st.error('ESTORNO NÃO CONFIRMADO. CONSULTE A RENEGOCIAÇÃO E ATUALIZE OS DADOS.')
+                else: st.rerun()
 
 elif page=='Controle de caixa':
     st.title('Controle de caixa')
@@ -1077,7 +1378,7 @@ elif page=='Controle de caixa':
 else:
     st.title('Relatórios gerenciais')
     report=st.radio('Tipo de relatório',['Clientes inadimplentes','Contratos','Lucro','Parcelas','Pagamentos'],horizontal=True)
-    loans=query("SELECT l.*,p.name AS cliente,p.tax AS cpf,p.phone AS telefone FROM loans l JOIN people p ON p.id=l.client ORDER BY l.issued DESC")
+    loans=query("SELECT l.*,p.name AS cliente,p.tax AS cpf,p.phone AS telefone, "+AGREEMENT_FIELDS+" FROM loans l JOIN people p ON p.id=l.client "+AGREEMENT_JOINS+" ORDER BY l.issued DESC")
     if report not in ('Lucro','Clientes inadimplentes'):
         a,b=st.columns(2)
         cpf=a.text_input('CPF/CNPJ DO DEVEDOR',key='rel_devedor_cpf').strip()
@@ -1116,13 +1417,20 @@ else:
         if start>end: st.error('Período inválido.'); st.stop()
         for l in loans:
             if not start<=l['issued']<=end: continue
+            if report=='Lucro' and l.get('agreement_state') not in (None,'ATIVADA'): continue
             items=[x for x in data if x['loan']==l['id']]; received=sum(x['pago'] for x in items); interest=sum(x['interest'] for x in items); charges=sum(x['encargos'] for x in items); discount=sum(x['desconto'] for x in items)
             r={'Contrato':l['id'],'Cliente':l['cliente'],'CPF/CNPJ':l['cpf'],'Emissão':l['issued'].strftime('%d/%m/%Y'),'Capital (R$)':l['principal'],'Recebido (R$)':received,'Saldo (R$)':sum(x['saldo'] for x in items)}
-            if report=='Lucro': r.update({'Juros previstos (R$)':interest,'Encargos (R$)':charges,'Descontos (R$)':discount,'Resultado bruto projetado (R$)':interest+charges-discount,'Caixa menos capital (R$)':received-l['principal']})
-            else: r.update({'Parcelas':len(items),'Situação':'Quitado' if items and all(x['saldo']<=0 for x in items) else 'Vencido' if any(x['saldo']>0 and x['due']<today_br() for x in items) else 'Em aberto'})
+            if report=='Lucro':
+                negotiated_discount=max(Decimal(0),l['original_balance']-l['agreed_total']) if l.get('agreement_state')=='ATIVADA' else Decimal(0)
+                disbursed=Decimal(0) if l.get('agreement_state')=='ATIVADA' else l['principal']
+                r['Capital (R$)']=disbursed
+                r.update({'Juros previstos (R$)':interest,'Encargos (R$)':charges,'Descontos (R$)':discount+negotiated_discount,'Resultado bruto projetado (R$)':interest+charges-discount-negotiated_discount,'Caixa menos capital (R$)':received-disbursed})
+            else:
+                situation=RENEG_LABELS[l['agreement_state']] if l.get('agreement_state') and l['agreement_state']!='ATIVADA' else 'Renegociado' if l.get('replacement_id') else 'Quitado' if items and all(x['saldo']<=0 for x in items) else 'Vencido' if any(x['saldo']>0 and x['due']<today_br() for x in items) else 'Em aberto'
+                r.update({'Parcelas':len(items),'Situação':situation,'Contrato original':l.get('source_loan') or '', 'Novo acordo':l.get('replacement_id') or ''})
             out.append(r)
         if report=='Lucro':
-            st.caption('PERÍODO PELA DATA DE EMISSÃO DO CONTRATO. VALORES RECEBIDOS E ENCARGOS SÃO ACUMULADOS ATÉ A CONSULTA, NÃO APENAS NO PERÍODO. RESULTADO BRUTO PROJETADO NÃO É LUCRO LÍQUIDO.')
+            st.caption('RENEGOCIAÇÕES NÃO REPRESENTAM NOVA LIBERAÇÃO DE CAPITAL; DESCONTOS NEGOCIADOS REDUZEM O RESULTADO PROJETADO. PERÍODO PELA DATA DE EMISSÃO DO CONTRATO. VALORES RECEBIDOS E ENCARGOS SÃO ACUMULADOS ATÉ A CONSULTA, NÃO APENAS NO PERÍODO. RESULTADO BRUTO PROJETADO NÃO É LUCRO LÍQUIDO.')
             grouped={}
             for r in out:
                 g=grouped.setdefault(r['Emissão'],{'Emissão':r['Emissão'],'Contratos':0})
