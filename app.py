@@ -192,6 +192,11 @@ def filtrar_parcelas_relatorio(data, situacao, hoje, inicio=None, fim=None):
         return [x for x in selecionadas if x['saldo'] > 0 and x['due'] < hoje]
     if situacao == 'A vencer':
         return [x for x in selecionadas if x['saldo'] > 0 and x['due'] >= hoje]
+    # A baixa por renegociação zera o saldo sem registrar pagamento.
+    if situacao == 'Pagas':
+        return [x for x in selecionadas if x['saldo'] == 0 and not x.get('renegotiated')]
+    if situacao == 'Renegociadas':
+        return [x for x in selecionadas if x.get('renegotiated')]
     return selecionadas
 
 def listar_todas_parcelas():
@@ -1121,7 +1126,7 @@ def client_edit_form(person, original):
             st.rerun()
 
 
-st.sidebar.title('Sistema • V3.6.6 WEB')
+st.sidebar.title('Sistema • V3.6.7 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas','Renegociações']
 icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎','↔']
@@ -1465,7 +1470,7 @@ else:
         cpf=a.text_input('CPF/CNPJ DO DEVEDOR',key='rel_devedor_cpf').strip()
         nome=b.text_input('NOME DO DEVEDOR',key='rel_devedor_nome').strip().casefold()
         if report=='Parcelas':
-            situacao_parcelas=st.radio('SITUAÇÃO DAS PARCELAS',['Todas','Vencidas','A vencer'],horizontal=True,key='rel_parcelas_situacao')
+            situacao_parcelas=st.radio('SITUAÇÃO DAS PARCELAS',['Todas','Vencidas','A vencer','Pagas','Renegociadas'],horizontal=True,key='rel_parcelas_situacao')
             inicio_col,fim_col=st.columns(2)
             inicio_parcelas=inicio_col.date_input('DATA INICIAL DE VENCIMENTO',value=None,format='DD/MM/YYYY',key='rel_parcelas_inicio')
             fim_parcelas=fim_col.date_input('DATA FINAL DE VENCIMENTO',value=None,format='DD/MM/YYYY',key='rel_parcelas_fim')
