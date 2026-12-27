@@ -276,8 +276,6 @@ def notes(l,p,c,items,unique,positions=None):
         if j: story.append(PageBreak())
         v=sum(x['capital']+x['interest'] for x in g); due=min(x['due'] for x in g)
         content=[Paragraph('NOTA PROMISSÓRIA',heading),Spacer(1,10),Table([[para(f'Nº {l["id"]}/{j+1:03d}'),para(f'Vencimento: {due:%d/%m/%Y}'),para(f'R$ {money(v)}')]],colWidths=[130,190,175],style=TableStyle([('GRID',(0,0),(-1,-1),0.7,colors.black),('VALIGN',(0,0),(-1,-1),'MIDDLE'),('TOPPADDING',(0,0),(-1,-1),8)])),Spacer(1,16),para(f'No dia {due:%d/%m/%Y}, pagarei por esta única via de NOTA PROMISSÓRIA a {c["name"]}, CPF/CNPJ {c["tax"]}, ou à sua ordem, a quantia de R$ {money(v)} ({ext(v)}), em moeda corrente nacional.'),para(f'Praça de pagamento: {c["city"]}'),para(f'Emitente: {p["name"]}'),para(f'CPF/CNPJ: {p["tax"]}'),para(f'Endereço: {p["address"]}'),para(f'Local e data de emissão: {p["city"]}, {l["issued"]:%d/%m/%Y}'),KeepTogether([SignatureSpace(90,0,positions),Table([['']],colWidths=[430],rowHeights=[1],hAlign='LEFT',style=TableStyle([('LINEBELOW',(0,0),(-1,-1),0.8,colors.black)])),para('Assinatura do emitente')])]
-        if agreement:=l.get('_renegotiation'):
-            content.insert(3,para(f"NOTA PROMISSÓRIA REFERENTE AO ACORDO DE RENEGOCIAÇÃO DO CONTRATO Nº {agreement['source_loan']}. MESMA DÍVIDA, SEM COBRANÇA EM DUPLICIDADE."))
         story.extend(content)
     SimpleDocTemplate(out,pagesize=A4,leftMargin=50,rightMargin=50,topMargin=55,bottomMargin=45).build(story)
     return out.getvalue()
@@ -1123,7 +1121,7 @@ def client_edit_form(person, original):
             st.rerun()
 
 
-st.sidebar.title('Sistema • V3.6.5 WEB')
+st.sidebar.title('Sistema • V3.6.6 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas','Renegociações']
 icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎','↔']
