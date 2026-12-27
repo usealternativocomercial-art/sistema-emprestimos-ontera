@@ -550,8 +550,12 @@ def sync_signature_entries(entries):
                 with db() as conn:
                     saved=conn.execute('UPDATE signature_requests SET state=%s,details=%s WHERE loan=%s AND remote_id=%s RETURNING loan',
                         (state,Jsonb(document),entry['loan'],entry['remote_id'])).fetchone()
-                    if saved and state=='ASSINADO':
-                        agreement_state=activate_agreement(conn,entry['loan'],entry['remote_id'],bool(debtor and individual_signature_state(debtor)=='CONCLUIDA'))
+                    # O documento inteiro continua com seu próprio status.
+                    # Ativação financeira depende exclusivamente da assinatura
+                    # CONFIRMADA do devedor identificado nesta consulta à API.
+                    debtor_confirmed=debtor is not None and individual_signature_state(debtor)=='CONCLUIDA'
+                    if saved and debtor_confirmed:
+                        agreement_state=activate_agreement(conn,entry['loan'],entry['remote_id'],debtor_confirmed)
                     else: agreement_state=entry.get('agreement_state')
                 entry['agreement_state']=agreement_state
             else:
@@ -629,6 +633,12 @@ def signatures_page():
                 else: st.error('NÃO FOI POSSÍVEL CONFIRMAR A SITUAÇÃO NO AUTENTIQUE. DADOS ANTERIORES PRESERVADOS.')
             if signature_last_checked(entry):
                 st.caption('ÚLTIMA CONSULTA CONFIRMADA: '+signature_date_label(signature_last_checked(entry)))
+            if entry.get('agreement_state')=='ATIVADA':
+                st.success('RENEGOCIAÇÃO ATIVADA NO FINANCEIRO — PARCELAS ORIGINAIS COM SALDO RENEGOCIADAS.')
+                if entry['state']=='PENDENTE':
+                    st.info('DEMAIS ASSINATURAS PODEM CONTINUAR PENDENTES NO AUTENTIQUE.')
+                elif entry['state']=='RECUSADO':
+                    st.warning('HÁ RECUSA NO DOCUMENTO. CONFIRA O AUTENTIQUE; NÃO HÁ ESTORNO AUTOMÁTICO.')
             if debtor_state=='CONCLUIDA':
                 st.success('ASSINATURA DO CLIENTE: CONCLUÍDA')
             elif debtor_state=='VALIDACAO_PENDENTE':
@@ -669,7 +679,7 @@ def emit_documents(l):
         state=l['_renegotiation']['state']
         if state!='PENDENTE':
             st.info('ACORDO '+RENEG_LABELS[state]+'. CONSULTE OS DOCUMENTOS ENVIADOS NA ABA ASSINATURAS.'); return
-        st.caption('DOCUMENTOS DA RENEGOCIAÇÃO — AGUARDANDO ASSINATURAS.')
+        st.caption('DOCUMENTOS DA RENEGOCIAÇÃO — AGUARDANDO ASSINATURA DO DEVEDOR.')
     p=query('SELECT * FROM people WHERE id=%s',(l['client'],))[0]
     c=query('SELECT * FROM people WHERE id=%s',(l['creditor'],))[0]
     items=query('SELECT * FROM installments WHERE loan=%s ORDER BY number',(l['id'],))
@@ -686,7 +696,7 @@ def emit_documents(l):
     signature_panel(l,p,c,items)
 # Agreements use real loan IDs but are not financial receivables until activated.
 # The original installments and all cash payments remain in their tables.
-RENEG_LABELS={'PENDENTE':'AGUARDANDO ASSINATURAS','ATIVADA':'ATIVADA',
+RENEG_LABELS={'PENDENTE':'AGUARDANDO DEVEDOR','ATIVADA':'ATIVADA',
               'REVISAR':'CONFERÊNCIA NECESSÁRIA','CANCELADA':'CANCELADA'}
 AGREEMENT_FIELDS="""rn.state AS agreement_state, rn.source_loan, rn.original_balance,
     rn.agreed_total, rn.source_snapshot, rn.review_reason, old.new_loan AS replacement_id,
@@ -798,7 +808,7 @@ def renegotiations_page():
     st.title('RENEGOCIAÇÃO DE DÍVIDAS')
     refresh_pending_agreements()
     if notice:=st.session_state.pop('reneg_notice',None): st.success(notice)
-    st.caption('O SALDO ORIGINAL PERMANECE EM ABERTO ATÉ A CONFIRMAÇÃO DE TODAS AS ASSINATURAS. A ATIVAÇÃO NÃO É RECEBIMENTO EM CAIXA. CONSULTA AUTOMÁTICA A CADA 3 MINUTOS NESTA ABA.')
+    st.caption('O ACORDO É ATIVADO COM A ASSINATURA CONFIRMADA DO DEVEDOR, INDEPENDENTE DAS DEMAIS. AS PARCELAS ORIGINAIS COM SALDO SÃO RENEGOCIADAS, SEM RECEBIMENTO EM CAIXA. CONSULTA AUTOMÁTICA A CADA 3 MINUTOS NESTA ABA.')
     debtor=select_debtor('reneg')
     if debtor is None: return
     data=query(VIEW+" WHERE l.client=%s ORDER BY i.due,i.id",(debtor['id'],))
@@ -816,7 +826,10 @@ def renegotiations_page():
             lid=selected['new_loan']
             if selected.get('review_reason'): st.warning(selected['review_reason'])
             if selected.get('signature_state')=='RECUSADO':
-                st.warning('ASSINATURA RECUSADA. O SALDO ORIGINAL CONTINUA EM ABERTO. CONFIRA O DOCUMENTO NO AUTENTIQUE ANTES DE NOVA NEGOCIAÇÃO.')
+                if selected['state']=='ATIVADA':
+                    st.warning('HÁ RECUSA NO DOCUMENTO. O ACORDO JÁ ESTÁ ATIVO NO FINANCEIRO; CONFIRA O AUTENTIQUE. NÃO HÁ ESTORNO AUTOMÁTICO.')
+                else:
+                    st.warning('HÁ RECUSA NO DOCUMENTO. CONFIRA A ASSINATURA DO DEVEDOR NO AUTENTIQUE; A ATIVAÇÃO DEPENDE DA CONFIRMAÇÃO DE SUA ASSINATURA.')
             if selected['state']=='PENDENTE' and selected.get('remote_id') and st.button('ATUALIZAR ASSINATURAS',key=f'reneg_refresh_{lid}'):
                 entries=query("""SELECT sr.*,p.name AS debtor_name,p.email AS debtor_email,p.phone AS debtor_phone,
                     c.name AS creditor_name,rn.state AS agreement_state FROM renegotiations rn JOIN signature_requests sr ON sr.loan=rn.new_loan
@@ -1110,7 +1123,7 @@ def client_edit_form(person, original):
             st.rerun()
 
 
-st.sidebar.title('Sistema • V3.6.4 WEB')
+st.sidebar.title('Sistema • V3.6.5 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas','Renegociações']
 icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎','↔']
