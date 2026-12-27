@@ -12,10 +12,11 @@ from lxml import etree
 from docx import Document
 import pandas as pd
 import secrets, hmac, os
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak, KeepTogether
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak, KeepTogether, LongTable
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib import colors
-from reportlab.lib.pagesizes import A4
+from reportlab.lib.pagesizes import A4, landscape
+from reportlab.pdfbase.pdfmetrics import stringWidth
 from xml.sax.saxutils import escape
 from pathlib import Path
 st.set_page_config(page_title='Sistema de Empréstimos',page_icon='📊',layout='wide')
@@ -207,6 +208,115 @@ def listar_todas_parcelas():
 
 def excel(data):
     b=BytesIO(); pd.DataFrame(data).map(lambda v: ('\''+v) if isinstance(v,str) and v.startswith(('=','+','-','@')) else v).to_excel(b,index=False); return b.getvalue()
+def relatorio_gerencial_pdf(report, registros, filtros, resumo=(), observacao=None):
+    """Exporta os mesmos registros filtrados da tela, sem consultar ou mudar o banco."""
+    out=BytesIO()
+    page_size=landscape(A4)
+    navy=colors.HexColor('#142B49')
+    blue=colors.HexColor('#174B78')
+    muted=colors.HexColor('#526478')
+    border=colors.HexColor('#DCE5EF')
+    doc=SimpleDocTemplate(out,pagesize=page_size,leftMargin=27,rightMargin=27,
+                          topMargin=62,bottomMargin=43,title='ONTERA - '+report.upper(),
+                          author='ONTERA')
+    emitted=datetime.now(ZoneInfo('America/Sao_Paulo')).strftime('%d/%m/%Y às %H:%M')
+    def safe(value):
+        if value is None: return ''
+        if isinstance(value,date): value=value.strftime('%d/%m/%Y')
+        # Paragraph interpreta marcação: dados cadastrados devem ser texto literal.
+        raw=''.join(ch if ch.isprintable() or ch in '\n\t' else ' ' for ch in str(value))
+        return escape(raw.upper()).replace('\n','<br/>')
+    def frame(canvas,doc):
+        w,h=page_size
+        canvas.saveState()
+        canvas.setFillColor(navy)
+        canvas.rect(0,h-46,w,46,stroke=0,fill=1)
+        canvas.setFillColor(colors.white)
+        canvas.setFont('Helvetica-Bold',17)
+        canvas.drawString(33,h-28,'ONTERA')
+        canvas.setFont('Helvetica',10)
+        canvas.drawString(128,h-27,'GESTÃO DE EMPRÉSTIMOS | RELATÓRIOS GERENCIAIS')
+        canvas.setFont('Helvetica',9)
+        canvas.drawRightString(w-33,h-27,emitted)
+        canvas.setStrokeColor(border)
+        canvas.line(33,32,w-33,32)
+        canvas.setFillColor(muted)
+        canvas.setFont('Helvetica',8)
+        canvas.drawString(33,19,'ONTERA | '+report.upper())
+        canvas.drawRightString(w-33,19,f'PÁGINA {doc.page}')
+        canvas.restoreState()
+    title=ParagraphStyle('RelTitle',fontName='Helvetica-Bold',fontSize=18,leading=21,textColor=navy,spaceAfter=10)
+    meta=ParagraphStyle('RelMeta',fontName='Helvetica',fontSize=9,leading=12,textColor=muted,spaceAfter=5)
+    summary=ParagraphStyle('RelSummary',fontName='Helvetica-Bold',fontSize=10,leading=13,textColor=blue,spaceAfter=10)
+    header=ParagraphStyle('RelHeader',fontName='Helvetica-Bold',fontSize=8,leading=10,textColor=colors.white)
+    body=ParagraphStyle('RelCell',fontName='Helvetica',fontSize=8,leading=10,textColor=navy,splitLongWords=True)
+    numeric=ParagraphStyle('RelNumber',parent=body,alignment=2)
+    story=[Paragraph(safe(report),title)]
+    for label,value in filtros:
+        story.append(Paragraph('<b>'+safe(label)+':</b> '+safe(value),meta))
+    parts=[f'REGISTROS: {len(registros)}']+[str(label)+': '+str(value) for label,value in resumo]
+    story.append(Paragraph(safe('  |  '.join(parts)),summary))
+    if observacao:
+        story.append(Paragraph(safe(observacao),meta))
+    story.append(Spacer(1,5))
+    if not registros:
+        story.append(Paragraph('NENHUM REGISTRO PARA OS FILTROS SELECIONADOS.',body))
+    else:
+        cols=list(registros[0].keys())
+        def weight(col):
+            name=col.upper()
+            if name=='CLIENTE': return 2.3
+            if name=='CPF/CNPJ': return 1.35
+            if name=='TELEFONE': return 1.2
+            if name=='SITUAÇÃO': return 1.45
+            if name in ('PARCELA','PARCELAS','CONTRATOS','ESTORNADO'): return .8
+            if name in ('CONTRATO ORIGINAL','NOVO ACORDO'): return .95
+            if name.endswith('(R$)'): return 1.25 if len(name)>20 else 1.15
+            return 1.05
+        weights=[weight(col) for col in cols]
+        if len(cols)>=9 and any(col.upper()=='CLIENTE' for col in cols):
+            # Relatórios muito largos: concentre espaço extra nos campos textuais.
+            weights=[7.5 if col.upper()=='CLIENTE' else 3.5 if col.upper()=='SITUAÇÃO' else .45 for col in cols]
+        # Evita quebrar palavras do cabeçalho e identificadores curtos.
+        min_widths=[]
+        for col in cols:
+            name=col.upper()
+            minimum=max(stringWidth(word,'Helvetica-Bold',8) for word in name.split())+12
+            if name.endswith('(R$)') or name in ('CPF/CNPJ','TELEFONE','EMISSÃO','VENCIMENTO','DATA','CONTRATO','CONTRATO ORIGINAL','NOVO ACORDO'):
+                values=(record.get(col) for record in registros)
+                value_width=max((stringWidth(money(v) if name.endswith('(R$)') else str(v),'Helvetica',8) for v in values if v is not None),default=0)
+                minimum=max(minimum,min(95,value_width+12))
+            min_widths.append(minimum)
+        available=doc.width-12
+        extra=available-sum(min_widths)
+        if extra>=0:
+            widths=[minimum+extra*w/sum(weights) for minimum,w in zip(min_widths,weights)]
+        else:
+            widths=[available*minimum/sum(min_widths) for minimum in min_widths]
+        table_rows=[[Paragraph(safe(col),header) for col in cols]]
+        for record in registros:
+            line=[]
+            for col in cols:
+                value=record.get(col)
+                is_money=col.upper().endswith('(R$)')
+                formatted=money(value) if is_money and value is not None else value
+                line.append(Paragraph(safe(formatted),numeric if is_money else body))
+            table_rows.append(line)
+        table=LongTable(table_rows,colWidths=widths,repeatRows=1,hAlign='LEFT',
+                        splitByRow=1,splitInRow=1)
+        table.setStyle(TableStyle([
+            ('BACKGROUND',(0,0),(-1,0),blue),
+            ('ROWBACKGROUNDS',(0,1),(-1,-1),[colors.white,colors.HexColor('#F0F5FA')]),
+            ('VALIGN',(0,0),(-1,-1),'TOP'),
+            ('LEFTPADDING',(0,0),(-1,-1),5),('RIGHTPADDING',(0,0),(-1,-1),5),
+            ('TOPPADDING',(0,0),(-1,-1),6),('BOTTOMPADDING',(0,0),(-1,-1),6),
+            ('LINEBELOW',(0,0),(-1,0),.6,navy),
+            ('LINEBELOW',(0,1),(-1,-1),.25,border),
+        ]))
+        story.append(table)
+    doc.build(story,onFirstPage=frame,onLaterPages=frame)
+    return out.getvalue()
+
 def replace_xml(raw,mapping):
     root=etree.fromstring(raw); ns={'w':'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}
     for p in root.xpath('//w:p',namespaces=ns):
@@ -1126,7 +1236,7 @@ def client_edit_form(person, original):
             st.rerun()
 
 
-st.sidebar.title('Sistema • V3.6.7 WEB')
+st.sidebar.title('Sistema • V3.6.8 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas','Renegociações']
 icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎','↔']
@@ -1542,5 +1652,24 @@ else:
             if col.endswith('(R$)'): df[col]=df[col].astype(float)
         df=upper_frame(df)
         st.dataframe(df,hide_index=True,column_config={col:st.column_config.NumberColumn(format='R$ %.2f') for col in df.columns if col.endswith('(R$)')})
-        st.download_button('Exportar relatório em Excel',excel(df),report.lower().replace(' ','_')+'.xlsx')
+        report_filename=report.lower().replace(' ','_')
+        pdf_filtros=[]
+        pdf_resumo=[]
+        pdf_observacao=None
+        if report not in ('Lucro','Clientes inadimplentes'):
+            pdf_filtros.extend([('CPF/CNPJ DO DEVEDOR',cpf or 'TODOS'),('NOME DO DEVEDOR',nome or 'TODOS')])
+        if report=='Parcelas':
+            pdf_filtros.extend([('SITUAÇÃO',situacao_parcelas),('VENCIMENTO INICIAL',inicio_parcelas or 'SEM LIMITE'),('VENCIMENTO FINAL',fim_parcelas or 'SEM LIMITE')])
+            pdf_resumo.append(('SALDO EM ABERTO DAS PARCELAS','R$ '+money(sum(x['Saldo (R$)'] for x in out if x['Saldo (R$)']>0))))
+        elif report=='Clientes inadimplentes':
+            pdf_filtros.extend([('VENCIMENTO INICIAL',start),('VENCIMENTO FINAL',end)])
+            pdf_resumo.append(('TOTAL VENCIDO','R$ '+money(sum(x['Saldo vencido (R$)'] for x in out))))
+        elif report in ('Contratos','Lucro'):
+            pdf_filtros.extend([('EMISSÃO INICIAL',start),('EMISSÃO FINAL',end)])
+            if report=='Lucro':
+                pdf_resumo.extend([('RESULTADO BRUTO PROJETADO','R$ '+money(sum(x['Resultado bruto projetado (R$)'] for x in out))),('CAIXA MENOS CAPITAL','R$ '+money(sum(x['Caixa menos capital (R$)'] for x in out)))])
+                pdf_observacao='RENEGOCIAÇÕES NÃO REPRESENTAM NOVA LIBERAÇÃO DE CAPITAL; DESCONTOS NEGOCIADOS REDUZEM O RESULTADO PROJETADO. PERÍODO PELA DATA DE EMISSÃO DO CONTRATO. VALORES RECEBIDOS E ENCARGOS SÃO ACUMULADOS ATÉ A CONSULTA, NÃO APENAS NO PERÍODO. RESULTADO BRUTO PROJETADO NÃO É LUCRO LÍQUIDO.'
+        excel_col,pdf_col=st.columns(2)
+        excel_col.download_button('Exportar relatório em Excel',excel(df),report_filename+'.xlsx',mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        pdf_col.download_button('Gerar relatório em PDF',relatorio_gerencial_pdf(report,out,pdf_filtros,pdf_resumo,pdf_observacao),report_filename+'.pdf',mime='application/pdf',key='rel_export_pdf')
     else: st.info('Nenhum registro para os filtros selecionados.')
