@@ -154,6 +154,105 @@ if not st.session_state.get('_reneg_schema_ready'):
         st.error('NÃO FOI POSSÍVEL INICIALIZAR O MÓDULO DE RENEGOCIAÇÃO. CONFIRA AS PERMISSÕES DO BANCO; NENHUMA ALTERAÇÃO FOI CONFIRMADA.')
         st.stop()
 
+def validar_cpf_getbyte(valor):
+    """Validação local antes de qualquer requisição que possa ser cobrada."""
+    import re
+    raw=(valor or '').strip()
+    if not re.fullmatch(r'(?:[0-9]{11}|[0-9]{3}\.[0-9]{3}\.[0-9]{3}-[0-9]{2})',raw):
+        raise ValueError('INFORME UM CPF COM 11 DÍGITOS, COM OU SEM PONTUAÇÃO.')
+    cpf=re.sub(r'[^0-9]','',raw)
+    if len(set(cpf))==1:
+        raise ValueError('CPF INVÁLIDO. CONFIRA OS DÍGITOS.')
+    def check_digit(n):
+        resto=sum(int(cpf[i])*(n+1-i) for i in range(n))*10%11
+        return 0 if resto==10 else resto
+    if check_digit(9)!=int(cpf[9]) or check_digit(10)!=int(cpf[10]):
+        raise ValueError('CPF INVÁLIDO. CONFIRA OS DÍGITOS.')
+    return cpf
+
+def consultar_getbyte_nome(cpf):
+    """Consulta básica oficial da getByte. Retém somente o nome solicitado."""
+    import requests
+    digits=validar_cpf_getbyte(cpf)
+    key=str(config('GETBYTE_API_KEY') or '').strip()
+    if not key:
+        raise ValueError('CONSULTA CPF NÃO CONFIGURADA. INFORME O NOME MANUALMENTE.')
+    try:
+        response=requests.post(
+            'https://gateway.getbyte.co/api/v1/cpf/basico',
+            headers={'Authorization':'Bearer '+key,'Accept':'application/json',
+                     'Content-Type':'application/json','User-Agent':'ONTERA/3.6.10'},
+            json={'cpf':digits},timeout=(5,20),allow_redirects=False)
+    except requests.RequestException:
+        # Não repetir automaticamente: uma falha de transporte pode ocorrer depois da cobrança.
+        raise ValueError('NÃO FOI POSSÍVEL CONFIRMAR A CONSULTA. VERIFIQUE O CONSUMO NO PAINEL GETBYTE ANTES DE TENTAR NOVAMENTE, OU INFORME O NOME MANUALMENTE.') from None
+    status=response.status_code
+    if status in (401,403):
+        raise ValueError('ACESSO GETBYTE NÃO AUTORIZADO. CONFIRA A CHAVE E AS PERMISSÕES.')
+    if status==402:
+        raise ValueError('SALDO GETBYTE INSUFICIENTE. RECARREGUE A CARTEIRA OU INFORME O NOME MANUALMENTE.')
+    if status==400:
+        raise ValueError('CPF OU SOLICITAÇÃO RECUSADA PELA GETBYTE. CONFIRA OS DADOS.')
+    if status==404:
+        raise ValueError('CPF NÃO ENCONTRADO NA GETBYTE. INFORME O NOME MANUALMENTE.')
+    if status==429:
+        raise ValueError('LIMITE DE CONSULTAS GETBYTE ATINGIDO. TENTE MAIS TARDE.')
+    if status==503:
+        raise ValueError('SERVIÇO GETBYTE TEMPORARIAMENTE INDISPONÍVEL. TENTE MAIS TARDE OU INFORME O NOME MANUALMENTE.')
+    if status!=200:
+        raise ValueError('A GETBYTE NÃO CONFIRMOU A CONSULTA. CONFIRA O CONSUMO ANTES DE TENTAR NOVAMENTE.')
+    try:
+        payload=response.json()
+        data=payload.get('data') if isinstance(payload,dict) else None
+        if not isinstance(data,dict):
+            raise ValueError()
+        returned_cpf=validar_cpf_getbyte(str(data.get('cpf') or ''))
+        nome=data.get('nome')
+        if returned_cpf!=digits or not isinstance(nome,str) or not nome.strip():
+            raise ValueError()
+        return ' '.join(nome.split()).upper()
+    except (ValueError,TypeError):
+        raise ValueError('A GETBYTE NÃO RETORNOU UM NOME CONFIRMADO PARA ESSE CPF. INFORME O NOME MANUALMENTE.') from None
+
+def limpar_nome_automatico_cpf(prefix):
+    state=st.session_state
+    state.pop(prefix+'_cpf_status',None)
+    anterior=state.get(prefix+'_cpf_result') or {}
+    try: atual=validar_cpf_getbyte(state.get(prefix+'_tax',''))
+    except ValueError: atual=None
+    if anterior and (atual!=anterior.get('cpf') or state.get(prefix+'_qual','pessoa física')!='pessoa física'):
+        # Não apaga um nome que o operador editou manualmente.
+        if state.get(prefix+'_name')==anterior.get('nome'):
+            state[prefix+'_name']=''
+
+def preencher_nome_getbyte(prefix):
+    """Disparado exclusivamente pelo botão: não consulta em cada rerun da página."""
+    state=st.session_state
+    status_key=prefix+'_cpf_status'
+    if state.get(prefix+'_qual','pessoa física')!='pessoa física':
+        state[status_key]=('warning','CONSULTA DISPONÍVEL SOMENTE PARA PESSOA FÍSICA.')
+        return
+    try:
+        cpf=validar_cpf_getbyte(state.get(prefix+'_tax',''))
+        anterior=state.get(prefix+'_cpf_result') or {}
+        if anterior.get('cpf')==cpf and anterior.get('nome'):
+            nome=anterior['nome']
+            status='NOME PREENCHIDO COM O RESULTADO DESTE CADASTRO. SEM NOVA CONSULTA.'
+        else:
+            nome=consultar_getbyte_nome(cpf)
+            state[prefix+'_cpf_result']={'cpf':cpf,'nome':nome}
+            status='NOME LOCALIZADO COM SUCESSO. CONFIRA OS DADOS ANTES DE CADASTRAR.'
+        state[prefix+'_name']=nome
+        state[status_key]=('success',status)
+    except ValueError as exc:
+        state[status_key]=('warning',str(exc))
+
+def limpar_metadados_cadastro_cliente():
+    # A consulta é restrita ao rascunho; não armazenamos o retorno em cache global.
+    prefix='new_client_'+str(st.session_state.get('person_revision',0))
+    for suffix in ('_cpf_result','_cpf_status','_cep_status','_cep_auto','_cep_confirmado'):
+        st.session_state.pop(prefix+suffix,None)
+
 def cep_digits(cep):
     import re
     raw=(cep or '').strip()
@@ -173,7 +272,7 @@ def buscar_endereco_cep(cep):
         raise ValueError('INFORME O CEP.')
     try:
         req=Request(f'https://viacep.com.br/ws/{digits}/json/',
-                    headers={'User-Agent':'ONTERA/3.6.9','Accept':'application/json'})
+                    headers={'User-Agent':'ONTERA/3.6.10','Accept':'application/json'})
         with urlopen(req,timeout=7) as response:
             payload=json.loads(response.read(65536))
         if not isinstance(payload,dict):
@@ -1352,7 +1451,7 @@ def client_edit_form(person, original):
             st.rerun()
 
 
-st.sidebar.title('Sistema • V3.6.9 WEB')
+st.sidebar.title('Sistema • V3.6.10 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas','Renegociações']
 icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎','↔']
@@ -1361,6 +1460,7 @@ for label,icon in zip(pages,icons):
     if st.sidebar.button(icon+'  '+label.upper(),key='nav_'+label,type='primary' if st.session_state.nav_page==label else 'secondary',use_container_width=True):
         
         # Entering the module always returns to the customer list.
+        limpar_metadados_cadastro_cliente()
         st.session_state.pop('client_new_open',None)
         if label!='Clientes':
             st.session_state.pop('client_edit',None)
@@ -1393,19 +1493,32 @@ elif page in ['Clientes','Credores']:
         # on_change no CEP sem perder dados já digitados. O formulário de credores é mantido.
         with (st.container() if kind=='cliente' else st.form('person_'+kind+'_'+revision)):
             st.subheader('Novo cadastro')
-            a,b=st.columns(2)
             if kind=='cliente':
-                name=a.text_input('Nome / razão social',key=prefix+'_name')
-                tax=b.text_input('CPF/CNPJ',key=prefix+'_tax')
+                qual=st.radio('Tipo de pessoa',['pessoa física','pessoa jurídica de direito privado'],horizontal=True,format_func=lambda x:'PESSOA FÍSICA' if x=='pessoa física' else 'PESSOA JURÍDICA',key=prefix+'_qual',on_change=limpar_nome_automatico_cpf,args=(prefix,))
+                tax_col,lookup_col=st.columns([3,1],vertical_alignment='bottom')
+                tax=tax_col.text_input('CPF/CNPJ',key=prefix+'_tax',on_change=limpar_nome_automatico_cpf,args=(prefix,))
+                if qual=='pessoa física':
+                    configured=bool(str(config('GETBYTE_API_KEY') or '').strip())
+                    lookup_col.button('CONSULTAR CPF',key=prefix+'_cpf_consultar',on_click=preencher_nome_getbyte,args=(prefix,),disabled=not configured,
+                                      help='CONSULTA CADASTRAL COBRADA PELA GETBYTE. USE APENAS PARA O CLIENTE EM CADASTRAMENTO.')
+                    if configured:
+                        st.caption('CONSULTA OPCIONAL, COBRADA PELA GETBYTE. O NOME SERÁ PREENCHIDO AUTOMATICAMENTE, E PODE SER EDITADO.')
+                    else:
+                        st.caption('CONSULTA CPF NÃO CONFIGURADA. PREENCHA O NOME MANUALMENTE.')
+                cpf_notice=st.session_state.get(prefix+'_cpf_status')
+                if cpf_notice:
+                    getattr(st,cpf_notice[0])(cpf_notice[1])
+                name=st.text_input('Nome / razão social',key=prefix+'_name')
+                a,b=st.columns(2)
                 rg=a.text_input('RG',key=prefix+'_rg')
                 phone=b.text_input('Telefone',key=prefix+'_phone')
                 email=st.text_input('E-mail',key=prefix+'_email')
-                qual=st.radio('Tipo de pessoa',['pessoa física','pessoa jurídica de direito privado'],horizontal=True,format_func=lambda x:'PESSOA FÍSICA' if x=='pessoa física' else 'PESSOA JURÍDICA',key=prefix+'_qual')
                 endereco_fields=campos_endereco_novo_cliente(prefix)
                 # A validação de CEP só é impeditiva no momento de cadastrar.
                 try: address,city=montar_endereco_cliente(*endereco_fields)
                 except ValueError: address=city=''
             else:
+                a,b=st.columns(2)
                 name=a.text_input('Nome / razão social'); tax=b.text_input('CPF/CNPJ'); rg=a.text_input('RG'); city=b.text_input('Cidade / UF'); phone=a.text_input('Telefone'); email=b.text_input('E-mail'); address=st.text_area('Endereço completo'); qual=st.radio('Tipo de pessoa',['pessoa física','pessoa jurídica de direito privado'],horizontal=True,format_func=lambda x:'PESSOA FÍSICA' if x=='pessoa física' else 'PESSOA JURÍDICA')
             files=[]
             limit=income=workplace=guarantee=None
@@ -1421,6 +1534,7 @@ elif page in ['Clientes','Credores']:
                 save_new=st.form_submit_button('Cadastrar')
                 cancel_new=False
             if cancel_new:
+                limpar_metadados_cadastro_cliente()
                 st.session_state.pop('client_new_open',None)
                 st.session_state.person_revision=st.session_state.get('person_revision',0)+1
                 st.rerun()
@@ -1438,6 +1552,7 @@ elif page in ['Clientes','Credores']:
                             conn.execute("UPDATE people SET client_code=nextval('client_code_seq') WHERE id=%s",(person_id,))
                         save_files(conn,person_id,files)
                     if kind=='cliente':
+                        limpar_metadados_cadastro_cliente()
                         st.session_state.pop('client_new_open',None)
                     st.session_state.person_revision=st.session_state.get('person_revision',0)+1; st.session_state.person_saved=True; st.rerun()
     st.subheader('Cadastros existentes')
