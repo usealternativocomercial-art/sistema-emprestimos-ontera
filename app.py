@@ -181,7 +181,7 @@ def consultar_getbyte_nome(cpf):
         response=requests.post(
             'https://gateway.getbyte.co/api/v1/cpf/basico',
             headers={'Authorization':'Bearer '+key,'Accept':'application/json',
-                     'Content-Type':'application/json','User-Agent':'ONTERA/3.6.10'},
+                     'Content-Type':'application/json','User-Agent':'ONTERA/3.6.11'},
             json={'cpf':digits},timeout=(5,20),allow_redirects=False)
     except requests.RequestException:
         # Não repetir automaticamente: uma falha de transporte pode ocorrer depois da cobrança.
@@ -272,7 +272,7 @@ def buscar_endereco_cep(cep):
         raise ValueError('INFORME O CEP.')
     try:
         req=Request(f'https://viacep.com.br/ws/{digits}/json/',
-                    headers={'User-Agent':'ONTERA/3.6.10','Accept':'application/json'})
+                    headers={'User-Agent':'ONTERA/3.6.11','Accept':'application/json'})
         with urlopen(req,timeout=7) as response:
             payload=json.loads(response.read(65536))
         if not isinstance(payload,dict):
@@ -1451,10 +1451,447 @@ def client_edit_form(person, original):
             st.rerun()
 
 
-st.sidebar.title('Sistema • V3.6.10 WEB')
+# CONSULTA SCPC (BOA VISTA) — módulo independente, acessível após o login.
+# Nenhuma chamada de crédito acontece ao digitar, navegar, abrir histórico ou gerar PDF.
+SCPC_SCHEMA = """
+CREATE TABLE IF NOT EXISTS ontera_scpc_consultas (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    person bigint NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+    cpf text NOT NULL CHECK (cpf ~ '^[0-9]{11}$'),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz NOT NULL,
+    finished_at timestamptz,
+    state text NOT NULL CHECK (state IN ('PENDENTE','CONCLUIDA','RECUSADA','INCERTA')),
+    resultado jsonb,
+    mensagem text,
+    CHECK ((state='CONCLUIDA' AND resultado IS NOT NULL) OR
+           (state<>'CONCLUIDA' AND resultado IS NULL))
+);
+CREATE INDEX IF NOT EXISTS ontera_scpc_person_history_idx
+    ON ontera_scpc_consultas(person, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS ontera_scpc_cpf_recent_idx
+    ON ontera_scpc_consultas(cpf, created_at DESC);
+CREATE INDEX IF NOT EXISTS ontera_scpc_expires_idx
+    ON ontera_scpc_consultas(expires_at);
+"""
+SCPC_URL='https://gateway.getbyte.co/api/v1/credito/boa-vista'
+SCPC_PAGE='Consultas de crédito'
+
+
+def scpc_retention_days():
+    """Prazo operacional configurável. Use apenas o período autorizado e necessário."""
+    raw=str(config('SCPC_RETENTION_DAYS') or '90').strip()
+    try:
+        days=int(raw)
+    except ValueError:
+        raise ValueError('CONFIGURE SCPC_RETENTION_DAYS COM UM PRAZO INTEIRO ENTRE 1 E 365 DIAS.') from None
+    if not 1<=days<=365:
+        raise ValueError('CONFIGURE SCPC_RETENTION_DAYS ENTRE 1 E 365 DIAS.')
+    return days
+
+
+def preparar_scpc():
+    """Migração aditiva. Não interrompe os módulos existentes se o banco recusar."""
+    now=datetime.now(ZoneInfo('UTC'))
+    try:
+        days=scpc_retention_days()
+        last=st.session_state.get('_scpc_maintenance')
+        if last and last[1]==days and now-last[0]<timedelta(hours=1):
+            return True
+        with db() as conn:
+            conn.execute('SELECT pg_advisory_xact_lock(270611)')
+            conn.execute(SCPC_SCHEMA)
+            conn.execute("""DELETE FROM ontera_scpc_consultas
+                WHERE expires_at<=now() OR created_at<=now()-(%s * interval '1 day')""",(days,))
+        st.session_state['_scpc_maintenance']=(now,days)
+        return True
+    except (psycopg.Error,ValueError):
+        st.session_state.pop('_scpc_maintenance',None)
+        return False
+
+
+def scpc_text(value, limit=500):
+    if not isinstance(value,(str,int)):
+        return None
+    value=' '.join(str(value).split())[:limit]
+    return value if value else None
+
+
+def scpc_amount(value):
+    """Valores desconhecidos nunca se tornam zero."""
+    if value is None or isinstance(value,bool):
+        return None
+    try:
+        number=Decimal(str(value))
+        if not number.is_finite() or number<0 or number>Decimal('9999999999999999.99'):
+            return None
+        return str(number.quantize(Decimal('0.01'),rounding=ROUND_HALF_UP))
+    except (ArithmeticError,ValueError,TypeError):
+        return None
+
+
+def scpc_count(value):
+    if isinstance(value,int) and not isinstance(value,bool) and 0<=value<=10000000:
+        return value
+    return None
+
+
+def normalizar_scpc(payload, cpf):
+    """Conserva somente dados de restrições do Boa Vista necessários à análise."""
+    if not isinstance(payload,dict) or not isinstance(payload.get('data'),dict):
+        raise ValueError('RESPOSTA SCPC INVÁLIDA OU INCOMPLETA.')
+    data=payload['data']
+    for key in ('cpf','documento','document'):
+        if data.get(key) is not None:
+            try:
+                returned=validar_cpf_getbyte(str(data[key]))
+            except ValueError:
+                raise ValueError('DOCUMENTO DA RESPOSTA SCPC NÃO CONFIRMADO.') from None
+            if returned!=cpf:
+                raise ValueError('DOCUMENTO DA RESPOSTA SCPC NÃO CONFERE.')
+    bases=data.get('bases')
+    base=bases.get('boa_vista') if isinstance(bases,dict) else None
+    if not isinstance(base,dict):
+        raise ValueError('A GETBYTE NÃO RETORNOU A BASE BOA VISTA.')
+    situation=base.get('situacao')
+    if situation not in ('consta','nada_consta','nao_informado'):
+        situation='nao_informado'
+    count=scpc_count(base.get('ocorrencias'))
+    total=scpc_amount(base.get('valor_total'))
+    if situation=='nada_consta' and (data.get('possui_restricao') is True or
+            (count is not None and count>0) or (total is not None and Decimal(total)>0)):
+        situation='nao_informado'
+    details=data.get('ocorrencias')
+    if not isinstance(details,list):
+        details=base.get('detalhes')
+    if not isinstance(details,list):
+        details=base.get('ocorrencias') if isinstance(base.get('ocorrencias'),list) else []
+    items=[]
+    for item in details:
+        if not isinstance(item,dict):
+            continue
+        if item.get('base') not in (None,'boa_vista'):
+            continue
+        fields={k:scpc_text(item.get(k)) for k in (
+            'credor','contrato','tipo','data','data_ocorrencia','data_vencimento',
+            'data_inclusao','data_disponibilizacao','cidade','uf')}
+        fields['valor']=scpc_amount(item.get('valor'))
+        if any(v is not None for v in fields.values()):
+            items.append(fields)
+    if situation=='nada_consta' and items:
+        situation='nao_informado'
+    return {'situacao':situation,'ocorrencias_total':count,'valor_total':total,'ocorrencias':items}
+
+
+class ScpcConsultaErro(ValueError):
+    def __init__(self,message,state='INCERTA'):
+        super().__init__(message)
+        self.state=state
+
+
+def consultar_getbyte_scpc(cpf):
+    import requests
+    cpf=validar_cpf_getbyte(cpf)
+    key=str(config('GETBYTE_API_KEY') or '').strip()
+    if not key:
+        raise ScpcConsultaErro('CHAVE GETBYTE NÃO CONFIGURADA.','RECUSADA')
+    try:
+        response=requests.post(SCPC_URL,
+            headers={'Authorization':'Bearer '+key,'Accept':'application/json',
+                     'Content-Type':'application/json','User-Agent':'ONTERA/3.6.11'},
+            json={'cpf':cpf},timeout=(5,30),allow_redirects=False)
+    except requests.RequestException:
+        raise ScpcConsultaErro('NÃO FOI POSSÍVEL CONFIRMAR A CONSULTA. VERIFIQUE O CONSUMO NO PAINEL GETBYTE ANTES DE REPETIR.') from None
+    errors={
+        400:'CPF OU SOLICITAÇÃO RECUSADA PELA GETBYTE.',
+        401:'CHAVE GETBYTE INVÁLIDA OU AUSENTE.',
+        402:'SALDO GETBYTE INSUFICIENTE.',
+        403:'SERVIÇO SCPC NÃO LIBERADO PARA SUA CONTA. SOLICITE ACESSO NA GETBYTE.',
+        429:'LIMITE DE CONSULTAS ATINGIDO. VERIFIQUE O PAINEL GETBYTE.',
+        503:'SERVIÇO SCPC TEMPORARIAMENTE INDISPONÍVEL.'
+    }
+    if response.status_code in errors:
+        raise ScpcConsultaErro(errors[response.status_code],'RECUSADA')
+    if response.status_code!=200:
+        raise ScpcConsultaErro('CONSULTA NÃO CONFIRMADA. CONFIRA O CONSUMO NA GETBYTE ANTES DE REPETIR.')
+    try:
+        return normalizar_scpc(response.json(),cpf)
+    except (ValueError,TypeError):
+        raise ScpcConsultaErro('RESPOSTA SCPC NÃO CONFIRMADA. CONFIRA O CONSUMO NA GETBYTE ANTES DE REPETIR.') from None
+
+
+def cpf_cliente_scpc(person):
+    if person.get('qualification')!='pessoa física':
+        raise ValueError('SCPC BOA VISTA DISPONÍVEL APENAS PARA PESSOA FÍSICA.')
+    return validar_cpf_getbyte(str(person.get('tax') or ''))
+
+
+def reservar_consulta_scpc(person_id, cpf, days):
+    """Reserva persistente antes da chamada paga; bloqueio entre sessões por CPF."""
+    with db() as conn:
+        conn.execute('SELECT pg_advisory_xact_lock(270612,hashtext(%s))',(cpf,))
+        person=conn.execute("""SELECT id,tax,qualification FROM people
+            WHERE id=%s AND kind='cliente' FOR UPDATE""",(person_id,)).fetchone()
+        if not person or cpf_cliente_scpc(person)!=cpf:
+            raise ValueError('CADASTRO ALTERADO OU NÃO LOCALIZADO. SELECIONE NOVAMENTE.')
+        recent=conn.execute("""SELECT id,state FROM ontera_scpc_consultas
+            WHERE cpf=%s AND state IN ('PENDENTE','CONCLUIDA','INCERTA')
+              AND created_at>now()-interval '1 hour'
+            ORDER BY created_at DESC,id DESC LIMIT 1""",(cpf,)).fetchone()
+        if recent:
+            raise ValueError('JÁ EXISTE CONSULTA OU TENTATIVA PARA ESTE CPF NOS ÚLTIMOS 60 MINUTOS. CONSULTE O HISTÓRICO; SE A SITUAÇÃO ESTIVER INCERTA, VERIFIQUE O PAINEL GETBYTE.')
+        row=conn.execute("""INSERT INTO ontera_scpc_consultas
+            (person,cpf,expires_at,state) VALUES (%s,%s,now()+(%s * interval '1 day'),'PENDENTE')
+            RETURNING id""",(person_id,cpf,days)).fetchone()
+        return row['id']
+
+
+def finalizar_consulta_scpc(cid, state, resultado=None, message=None):
+    import json
+    raw=json.dumps(resultado,ensure_ascii=False,allow_nan=False) if resultado is not None else None
+    with db() as conn:
+        updated=conn.execute("""UPDATE ontera_scpc_consultas SET
+            state=%s,resultado=%s::jsonb,mensagem=%s,finished_at=now()
+            WHERE id=%s AND state='PENDENTE' RETURNING id""",
+            (state,raw,message,cid)).fetchone()
+        if updated is None:
+            raise ValueError('REGISTRO DA CONSULTA NÃO ESTÁ MAIS DISPONÍVEL.')
+
+
+def executar_consulta_scpc(person_id, cpf):
+    if not st.session_state.get('auth'):
+        raise ValueError('ACESSO RESTRITO.')
+    if not str(config('GETBYTE_API_KEY') or '').strip():
+        raise ValueError('CONFIGURE GETBYTE_API_KEY.')
+    cid=reservar_consulta_scpc(person_id,cpf,scpc_retention_days())
+    try:
+        result=consultar_getbyte_scpc(cpf)
+    except ScpcConsultaErro as exc:
+        try:
+            finalizar_consulta_scpc(cid,exc.state,message=str(exc))
+        except (psycopg.Error,ValueError):
+            raise ValueError('NÃO FOI POSSÍVEL FINALIZAR O REGISTRO. VERIFIQUE O PAINEL GETBYTE ANTES DE REPETIR.') from None
+        raise
+    try:
+        finalizar_consulta_scpc(cid,'CONCLUIDA',resultado=result)
+    except (psycopg.Error,ValueError):
+        raise ValueError('A API RESPONDEU, MAS O SALVAMENTO NÃO FOI CONFIRMADO. NÃO REPITA A CONSULTA; VERIFIQUE O HISTÓRICO E O PAINEL GETBYTE.') from None
+    return cid
+
+
+def scpc_date(value):
+    if isinstance(value,datetime):
+        return value.astimezone(ZoneInfo('America/Sao_Paulo')).strftime('%d/%m/%Y %H:%M')
+    if not value:
+        return 'NÃO INFORMADO'
+    try:
+        return date.fromisoformat(str(value)[:10]).strftime('%d/%m/%Y')
+    except ValueError:
+        return str(value)
+
+
+def scpc_money(value):
+    return 'NÃO INFORMADO' if value is None else 'R$ '+money(Decimal(value))
+
+
+def scpc_label(result):
+    return {'consta':'COM RESTRIÇÕES NO SCPC',
+            'nada_consta':'NADA CONSTA NO SCPC',
+            'nao_informado':'SCPC NÃO INFORMADO'}.get(result.get('situacao'),'SCPC NÃO INFORMADO')
+
+
+def scpc_detalhes(result):
+    rows=[]
+    for item in result.get('ocorrencias',[]):
+        rows.append({'CREDOR':item.get('credor') or 'NÃO INFORMADO',
+                     'CONTRATO':item.get('contrato') or 'NÃO INFORMADO',
+                     'TIPO':item.get('tipo') or 'NÃO INFORMADO',
+                     'VALOR':scpc_money(item.get('valor')),
+                     'DATA DA OCORRÊNCIA':scpc_date(item.get('data_ocorrencia') or item.get('data')),
+                     'VENCIMENTO':scpc_date(item.get('data_vencimento')),
+                     'INCLUSÃO':scpc_date(item.get('data_inclusao') or item.get('data_disponibilizacao')),
+                     'LOCAL':' / '.join(v for v in (item.get('cidade'),item.get('uf')) if v) or 'NÃO INFORMADO'})
+    return rows
+
+
+def scpc_show_result(person, entry):
+    result=entry['resultado']
+    label=scpc_label(result)
+    if result.get('situacao')=='consta':
+        st.warning(label)
+    elif result.get('situacao')=='nada_consta':
+        st.success(label)
+    else:
+        st.warning('SCPC NÃO INFORMADO — NÃO INTERPRETE COMO AUSÊNCIA DE RESTRIÇÕES.')
+    a,b=st.columns(2)
+    count=result.get('ocorrencias_total')
+    a.metric('OCORRÊNCIAS',str(count) if count is not None else 'NÃO INFORMADO')
+    b.metric('VALOR INFORMADO',scpc_money(result.get('valor_total')))
+    detail_rows=scpc_detalhes(result)
+    if detail_rows:
+        st.dataframe(upper_frame(pd.DataFrame(detail_rows)),hide_index=True,use_container_width=True)
+    else:
+        st.caption('A API NÃO FORNECEU DETALHES INDIVIDUAIS NESTA RESPOSTA.')
+    st.caption('RESULTADO DO BOA VISTA NA DATA DA CONSULTA. NÃO ABRANGE SERASA, SCORE OU PROTESTOS.')
+    # Apenas gera PDF do registro salvo. Nenhuma chamada à API.
+    rows=detail_rows or [{'SITUAÇÃO':label,'OCORRÊNCIAS':str(count) if count is not None else 'NÃO INFORMADO',
+                           'VALOR':scpc_money(result.get('valor_total'))}]
+    try:
+        pdf=relatorio_gerencial_pdf('Consulta SCPC — confidencial',rows,
+            [('CLIENTE',person['name']),('CÓDIGO',person.get('client_code')),
+             ('CPF',entry['cpf']),('CONSULTA',scpc_date(entry['created_at'])),('FONTE','GETBYTE / BOA VISTA')],
+            [('SITUAÇÃO',label),('VALOR INFORMADO',scpc_money(result.get('valor_total')))],
+            'USO RESTRITO À FINALIDADE DE CRÉDITO. RESULTADO HISTÓRICO, NÃO CERTIDÃO ATUAL. NÃO ABRANGE OUTROS BIRÔS.')
+    except Exception:
+        st.warning('NÃO FOI POSSÍVEL GERAR O PDF. O RESULTADO CONTINUA SALVO NO HISTÓRICO.')
+    else:
+        st.download_button('BAIXAR PDF SCPC',pdf,f'SCPC_{entry["id"]}.pdf',mime='application/pdf',key=f'scpc_pdf_{entry["id"]}')
+
+
+def abrir_scpc(person_id):
+    st.session_state.pop('client_edit',None)
+    st.session_state.pop('client_new_open',None)
+    limpar_metadados_cadastro_cliente()
+    st.session_state['scpc_prefill_id']=person_id
+    st.session_state.pop('scpc_notice',None)
+    for key in ('scpc_name','scpc_tax','scpc_code','scpc_selected'):
+        st.session_state.pop(key,None)
+    st.session_state.nav_page=SCPC_PAGE
+    st.rerun()
+
+
+def scpc_clear_search():
+    for key in ('scpc_name','scpc_tax','scpc_code','scpc_selected','scpc_prefill_id'):
+        st.session_state.pop(key,None)
+
+
+def consultas_credito_page(ready):
+    st.title('CONSULTAS DE CRÉDITO')
+    st.caption('BOA VISTA / SCPC • SOMENTE CPF • HISTÓRICO RESTRITO')
+    if not ready:
+        st.error('NÃO FOI POSSÍVEL INICIALIZAR O HISTÓRICO SCPC. VERIFIQUE AS PERMISSÕES DO BANCO E O PRAZO DE RETENÇÃO.')
+        return
+    days=scpc_retention_days()
+    st.caption(f'RETENÇÃO CONFIGURADA: {days} DIAS. UTILIZE SOMENTE PARA FINALIDADE AUTORIZADA PELA GETBYTE.')
+    prefill=st.session_state.pop('scpc_prefill_id',None)
+    if prefill is not None:
+        found=query("SELECT client_code FROM people WHERE id=%s AND kind='cliente'",(prefill,))
+        if found:
+            st.session_state['scpc_code']=str(found[0]['client_code'])
+    notice=st.session_state.pop('scpc_notice',None)
+    if notice:
+        getattr(st,notice[0])(notice[1])
+    with st.form('scpc_search'):
+        a,b,c=st.columns([2,1.5,1])
+        name=a.text_input('NOME DO CLIENTE',placeholder='NOME COMPLETO OU PARCIAL',key='scpc_name')
+        tax=b.text_input('CPF',placeholder='COM OU SEM PONTUAÇÃO',key='scpc_tax')
+        code=c.text_input('CÓDIGO DO CLIENTE',max_chars=6,key='scpc_code')
+        a,b=st.columns(2)
+        a.form_submit_button('PESQUISAR',type='primary')
+        b.form_submit_button('LIMPAR FILTROS',on_click=scpc_clear_search)
+    if not any(str(v or '').strip() for v in (name,tax,code)):
+        st.info('INFORME O NOME, CPF OU CÓDIGO DE UM CLIENTE CADASTRADO.')
+        return
+    try:
+        people=query("SELECT id,name,tax,client_code,qualification FROM people WHERE kind='cliente' ORDER BY name,id")
+        clients=filter_client_records(people,name,tax,code)
+    except ValueError as exc:
+        st.warning(str(exc)); return
+    if not clients:
+        st.info('NENHUM CLIENTE LOCALIZADO.'); return
+    if len(clients)==1:
+        person=clients[0]
+    else:
+        options={p['id']:p for p in clients}
+        pid=st.selectbox('SELECIONAR CLIENTE',list(options),index=None,
+            format_func=lambda k:f"{options[k]['client_code']} — {options[k]['name']} — {options[k]['tax']}",
+            key='scpc_selected')
+        if pid not in options:
+            return
+        person=options[pid]
+    st.subheader(f"{person['client_code']} — {person['name']}")
+    st.caption('CPF/CNPJ: '+person['tax'])
+    try:
+        cpf=cpf_cliente_scpc(person)
+    except ValueError as exc:
+        st.info(str(exc)); return
+    st.markdown('**NOVA CONSULTA SCPC**')
+    st.caption('TARIFA DE TABELA: R$ 4,90 POR CONSULTA RESPONDIDA (INCLUSIVE NADA CONSTA). CONFIRA O PREÇO DA SUA CONTA.')
+    configured=bool(str(config('GETBYTE_API_KEY') or '').strip())
+    if not configured:
+        st.warning('CHAVE GETBYTE NÃO CONFIGURADA.')
+    # Form confirma o cliente/documento antes de disparar a consulta. Chave inclui CPF para
+    # impedir que confirmação de um cadastro seja transportada a outro.
+    form_key=f'scpc_request_{person["id"]}_{cpf}_{st.session_state.get("scpc_form_revision",0)}'
+    with st.form(form_key,clear_on_submit=True):
+        confirm=st.checkbox('CONFIRMO A FINALIDADE DE CRÉDITO AUTORIZADA, O ARMAZENAMENTO PERMITIDO E O CUSTO DESTA CONSULTA.')
+        submitted=st.form_submit_button('CONSULTA SCPC',type='primary',disabled=not configured)
+    if submitted:
+        if not confirm:
+            st.warning('CONFIRME A FINALIDADE, O ARMAZENAMENTO E A COBRANÇA PARA PROSSEGUIR.')
+        else:
+            try:
+                with st.spinner('CONSULTANDO BOA VISTA / SCPC...'):
+                    new_id=executar_consulta_scpc(person['id'],cpf)
+                st.session_state['scpc_notice']=('success','CONSULTA SCPC REALIZADA E REGISTRADA NO HISTÓRICO.')
+                st.session_state['scpc_latest_id']=new_id
+            except ValueError as exc:
+                st.session_state['scpc_notice']=('warning',str(exc))
+            except psycopg.Error:
+                st.session_state['scpc_notice']=('error','FALHA NA CONEXÃO COM O BANCO. VERIFIQUE O HISTÓRICO ANTES DE TENTAR NOVAMENTE.')
+            st.session_state['scpc_form_revision']=st.session_state.get('scpc_form_revision',0)+1
+            st.rerun()
+    st.divider()
+    st.subheader('HISTÓRICO DE CONSULTAS')
+    history=query("""SELECT id,created_at,expires_at,state,resultado->>'situacao' AS situacao
+        FROM ontera_scpc_consultas
+        WHERE person=%s AND cpf=%s AND expires_at>now() AND created_at>now()-(%s * interval '1 day')
+        ORDER BY created_at DESC,id DESC""",(person['id'],cpf,days))
+    if not history:
+        st.info('NENHUMA CONSULTA REGISTRADA PARA ESTE CLIENTE E CPF.')
+        return
+    st.caption(f'{len(history)} REGISTRO(S). ABRIR O HISTÓRICO NÃO CONSOME A API. OS RESULTADOS REFLETEM A DATA DA CONSULTA.')
+    labels={}
+    for record in history:
+        if record['state']=='CONCLUIDA':
+            title=scpc_label({'situacao':record['situacao']})
+        else:
+            title={'PENDENTE':'CONSULTA NÃO FINALIZADA','RECUSADA':'CONSULTA RECUSADA',
+                   'INCERTA':'CONSULTA NÃO CONFIRMADA'}.get(record['state'],'NÃO CONFIRMADA')
+        labels[record['id']]=f"{scpc_date(record['created_at'])} — {title}"
+    latest_id=st.session_state.pop('scpc_latest_id',None)
+    ids=list(labels)
+    selected=st.selectbox('SELECIONAR CONSULTA DO HISTÓRICO',ids,
+        index=ids.index(latest_id) if latest_id in ids else 0,format_func=lambda k:labels[k],
+        key=f'scpc_history_{person["id"]}_{cpf}_{st.session_state.get("scpc_form_revision",0)}')
+    entries=query("""SELECT id,cpf,created_at,expires_at,state,resultado,mensagem
+        FROM ontera_scpc_consultas WHERE id=%s AND person=%s AND cpf=%s
+            AND expires_at>now() AND created_at>now()-(%s * interval '1 day')""",
+        (selected,person['id'],cpf,days))
+    if not entries:
+        st.info('REGISTRO INDISPONÍVEL. ATUALIZE A PÁGINA.'); return
+    entry=entries[0]
+    with st.container(border=True):
+        st.caption('CONSULTADO EM: '+scpc_date(entry['created_at']))
+        if entry['state']=='CONCLUIDA':
+            scpc_show_result(person,entry)
+        else:
+            st.warning(entry['mensagem'] or 'RESULTADO NÃO GRAVADO. VERIFIQUE O PAINEL DA GETBYTE ANTES DE REPETIR.')
+        st.caption('EXPIRA EM: '+scpc_date(entry['expires_at']))
+        # Preserve the latest hour's anti-duplicate reservation.
+        recent=entry['created_at']>datetime.now(ZoneInfo('UTC'))-timedelta(hours=1)
+        if not recent and st.checkbox('CONFIRMAR EXCLUSÃO DESTE REGISTRO',key=f'scpc_delete_confirm_{entry["id"]}'):
+            if st.button('EXCLUIR CONSULTA DO HISTÓRICO',key=f'scpc_delete_{entry["id"]}'):
+                query('DELETE FROM ontera_scpc_consultas WHERE id=%s AND person=%s AND cpf=%s AND created_at<=now()-interval \'1 hour\'',(entry['id'],person['id'],cpf))
+                st.session_state['scpc_form_revision']=st.session_state.get('scpc_form_revision',0)+1
+                st.rerun()
+
+
+scpc_ready=preparar_scpc()
+st.sidebar.title('Sistema • V3.6.11 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
-pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas','Renegociações']
-icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎','↔']
+pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas','Renegociações',SCPC_PAGE]
+icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎','↔','⌕']
 if 'nav_page' not in st.session_state: st.session_state.nav_page=pages[0]
 for label,icon in zip(pages,icons):
     if st.sidebar.button(icon+'  '+label.upper(),key='nav_'+label,type='primary' if st.session_state.nav_page==label else 'secondary',use_container_width=True):
@@ -1505,6 +1942,7 @@ elif page in ['Clientes','Credores']:
                         st.caption('CONSULTA OPCIONAL, COBRADA PELA GETBYTE. O NOME SERÁ PREENCHIDO AUTOMATICAMENTE, E PODE SER EDITADO.')
                     else:
                         st.caption('CONSULTA CPF NÃO CONFIGURADA. PREENCHA O NOME MANUALMENTE.')
+                    st.caption('PARA CONSULTAR O SCPC, USE CADASTRAR E CONSULTAR SCPC AO FINAL DO FORMULÁRIO.')
                 cpf_notice=st.session_state.get(prefix+'_cpf_status')
                 if cpf_notice:
                     getattr(st,cpf_notice[0])(cpf_notice[1])
@@ -1530,15 +1968,24 @@ elif page in ['Clientes','Credores']:
                 save_col,cancel_col=st.columns(2)
                 save_new=save_col.button('CADASTRAR',type='primary',key=prefix+'_save')
                 cancel_new=cancel_col.button('CANCELAR',key=prefix+'_cancel')
+                save_scpc=False
+                if qual=='pessoa física':
+                    save_scpc=st.button('CADASTRAR E CONSULTAR SCPC',key=prefix+'_save_scpc',disabled=not scpc_ready,
+                                        help='SALVA O CADASTRO E ABRE A CONSULTA SCPC. A COBRANÇA SÓ OCORRE APÓS CONFIRMAÇÃO.')
+                    save_new=save_new or save_scpc
             else:
                 save_new=st.form_submit_button('Cadastrar')
                 cancel_new=False
+                save_scpc=False
             if cancel_new:
                 limpar_metadados_cadastro_cliente()
                 st.session_state.pop('client_new_open',None)
                 st.session_state.person_revision=st.session_state.get('person_revision',0)+1
                 st.rerun()
             if save_new:
+                if save_scpc:
+                    try: validar_cpf_getbyte(tax)
+                    except ValueError as exc: st.error(str(exc)); st.stop()
                 if kind=='cliente':
                     try: cep_digits(endereco_fields[0])
                     except ValueError as exc: st.error(str(exc)); st.stop()
@@ -1554,7 +2001,10 @@ elif page in ['Clientes','Credores']:
                     if kind=='cliente':
                         limpar_metadados_cadastro_cliente()
                         st.session_state.pop('client_new_open',None)
-                    st.session_state.person_revision=st.session_state.get('person_revision',0)+1; st.session_state.person_saved=True; st.rerun()
+                    st.session_state.person_revision=st.session_state.get('person_revision',0)+1
+                    if save_scpc:
+                        abrir_scpc(person_id)
+                    st.session_state.person_saved=True; st.rerun()
     st.subheader('Cadastros existentes')
     if kind=='cliente':
         client_filters=client_search_fields()
@@ -1589,6 +2039,10 @@ elif page in ['Clientes','Credores']:
                         work=st.text_input('Local de trabalho',value=person['workplace'] or ''); guar=st.text_area('Garantia',value=person['guarantee'] or '')
                         if st.form_submit_button('Atualizar informações financeiras'):
                             query('UPDATE people SET credit_limit=%s,income=%s,workplace=%s,guarantee=%s WHERE id=%s',(lim,inc,work.upper(),guar.upper(),person['id'])); st.session_state.person_saved=True; st.rerun()
+                if person.get('qualification')=='pessoa física':
+                    if st.button('CONSULTA SCPC',key=f"scpc_client_{person['id']}",disabled=not scpc_ready,
+                                 help='ABRIR CONSULTAS DE CRÉDITO DESTE CLIENTE.'):
+                        abrir_scpc(person['id'])
                 st.markdown('**DOCUMENTOS E SELFIES**')
                 for att in query('SELECT id,category,filename,mime FROM client_attachments WHERE person=%s ORDER BY id',(person['id'],)):
                     if st.checkbox(att['category']+' — '+att['filename'],key='att_'+str(att['id'])):
@@ -1611,6 +2065,8 @@ elif page in ['Clientes','Credores']:
                             conn.execute('DELETE FROM client_attachments WHERE person=%s',(person['id'],))
                             conn.execute("DELETE FROM people WHERE id=%s AND kind='cliente'",(person['id'],))
                         st.rerun()
+elif page==SCPC_PAGE:
+    consultas_credito_page(scpc_ready)
 elif page=='Empréstimos':
     st.title(page)
     if st.session_state.pop('loan_reset_pending',False):
