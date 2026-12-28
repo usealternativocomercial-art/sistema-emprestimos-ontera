@@ -154,6 +154,122 @@ if not st.session_state.get('_reneg_schema_ready'):
         st.error('NÃO FOI POSSÍVEL INICIALIZAR O MÓDULO DE RENEGOCIAÇÃO. CONFIRA AS PERMISSÕES DO BANCO; NENHUMA ALTERAÇÃO FOI CONFIRMADA.')
         st.stop()
 
+def cep_digits(cep):
+    import re
+    raw=(cep or '').strip()
+    if not raw:
+        return ''
+    if not re.fullmatch(r'[0-9]{5}-?[0-9]{3}',raw):
+        raise ValueError('INFORME UM CEP COM 8 DÍGITOS.')
+    return raw.replace('-','')
+
+def buscar_endereco_cep(cep):
+    """Envia exclusivamente o CEP ao ViaCEP; sem dados pessoais do cadastro."""
+    import json
+    from urllib.request import Request, urlopen
+    from urllib.error import URLError
+    digits=cep_digits(cep)
+    if not digits:
+        raise ValueError('INFORME O CEP.')
+    try:
+        req=Request(f'https://viacep.com.br/ws/{digits}/json/',
+                    headers={'User-Agent':'ONTERA/3.6.9','Accept':'application/json'})
+        with urlopen(req,timeout=7) as response:
+            payload=json.loads(response.read(65536))
+        if not isinstance(payload,dict):
+            raise ValueError('RESPOSTA DO CEP INVÁLIDA.')
+    except (URLError,OSError,ValueError):
+        raise ValueError('NÃO FOI POSSÍVEL CONSULTAR O CEP AGORA. PREENCHA MANUALMENTE OU TENTE NOVAMENTE.') from None
+    if payload.get('erro') is True or str(payload.get('erro','')).lower()=='true':
+        raise ValueError('CEP NÃO ENCONTRADO. CONFIRA O NÚMERO OU PREENCHA MANUALMENTE.')
+    result={field:str(payload.get(api_field) or '').strip().upper()
+            for field,api_field in [('logradouro','logradouro'),('bairro','bairro'),('cidade','localidade'),('uf','uf')]}
+    if not result['cidade'] or not result['uf']:
+        raise ValueError('O SERVIÇO NÃO RETORNOU A CIDADE/UF. PREENCHA MANUALMENTE OU TENTE NOVAMENTE.')
+    return result
+
+def atualizar_endereco_cep(prefix):
+    """Callback fora de st.form: consulta ao concluir o campo ou clicar em consultar."""
+    state=st.session_state
+    status_key=prefix+'_cep_status'
+    cep_key=prefix+'_cep'
+    last_key=prefix+'_cep_auto'
+    previous=state.get(last_key,{})
+    previous_cep=state.get(prefix+'_cep_confirmado')
+    raw=state.get(cep_key,'')
+    try:
+        digits=cep_digits(raw)
+    except ValueError as exc:
+        state[status_key]=('warning',str(exc))
+        digits=None
+    if digits is not None and digits:
+        state[cep_key]=digits[:5]+'-'+digits[5:]
+        try:
+            result=buscar_endereco_cep(digits)
+        except ValueError as exc:
+            state[status_key]=('warning',str(exc))
+        else:
+            # Atualiza dados retornados, não apaga campos manuais ausentes no novo CEP.
+            for field,value in result.items():
+                key=prefix+'_'+field
+                if value:
+                    state[key]=value
+                elif previous.get(field) and state.get(key)==previous[field]:
+                    state[key]=''
+            state[last_key]={field:value for field,value in result.items() if value}
+            state[prefix+'_cep_confirmado']=digits
+            if not result['logradouro'] or not result['bairro']:
+                state[status_key]=('info','CEP LOCALIZADO. COMPLETE OS CAMPOS DE ENDEREÇO QUE ESTIVEREM EM BRANCO.')
+            else:
+                state[status_key]=('success','ENDEREÇO LOCALIZADO. INFORME O NÚMERO E O COMPLEMENTO, SE HOUVER.')
+            return
+    elif digits=='':
+        state.pop(status_key,None)
+    # Se a consulta falhar, não deixe rua/cidade automáticas de um CEP anterior
+    # parecerem confirmadas para o novo CEP. Dados manuais e número/complemento são preservados.
+    if digits and digits==previous_cep:
+        return
+    for field,value in previous.items():
+        key=prefix+'_'+field
+        if value and state.get(key)==value:
+            state[key]=''
+    state.pop(last_key,None)
+    state.pop(prefix+'_cep_confirmado',None)
+
+def montar_endereco_cliente(cep,logradouro,numero,complemento,bairro,cidade,uf):
+    digits=cep_digits(cep)
+    # O contrato e os outros aplicativos continuam lendo os campos address e city.
+    cidade_uf=cidade.strip().upper()
+    if cidade_uf and uf.strip():
+        cidade_uf+='/'+uf.strip().upper()
+    if not logradouro.strip():
+        return '',cidade_uf
+    partes=[str(x).strip().upper() for x in (logradouro,numero,complemento,bairro,cidade_uf) if str(x).strip()]
+    endereco=', '.join(partes)
+    if digits:
+        endereco+=' - CEP '+digits[:5]+'-'+digits[5:]
+    return endereco,cidade_uf
+
+def campos_endereco_novo_cliente(prefix):
+    st.subheader('Endereço')
+    cep_col,btn_col=st.columns([3,1],vertical_alignment='bottom')
+    cep=cep_col.text_input('CEP',key=prefix+'_cep',placeholder='00000-000',max_chars=9,
+                          on_change=atualizar_endereco_cep,args=(prefix,),
+                          help='AO CONCLUIR O CEP, PRESSIONE ENTER OU SAIA DO CAMPO PARA BUSCAR O ENDEREÇO.')
+    btn_col.button('CONSULTAR CEP',key=prefix+'_cep_consultar',on_click=atualizar_endereco_cep,args=(prefix,))
+    aviso=st.session_state.get(prefix+'_cep_status')
+    if aviso:
+        getattr(st,aviso[0])(aviso[1])
+    rua=st.text_input('Logradouro',key=prefix+'_logradouro',placeholder='RUA / AVENIDA')
+    a,b=st.columns(2)
+    numero=a.text_input('Número',key=prefix+'_numero',placeholder='NÚMERO OU S/N')
+    complemento=b.text_input('Complemento',key=prefix+'_complemento')
+    a,b,c=st.columns([2,2,1])
+    bairro=a.text_input('Bairro',key=prefix+'_bairro')
+    cidade=b.text_input('Cidade',key=prefix+'_cidade')
+    uf=c.text_input('UF',key=prefix+'_uf',max_chars=2)
+    return cep,rua,numero,complemento,bairro,cidade,uf
+
 def attachment_inputs(key):
     docs=st.file_uploader('ANEXAR DOCUMENTOS',type=['pdf','png','jpg','jpeg'],accept_multiple_files=True,key=key+'_docs')
     photo=st.file_uploader('ANEXAR SELFIE',type=['png','jpg','jpeg'],key=key+'_photo')
@@ -1236,7 +1352,7 @@ def client_edit_form(person, original):
             st.rerun()
 
 
-st.sidebar.title('Sistema • V3.6.8 WEB')
+st.sidebar.title('Sistema • V3.6.9 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas','Renegociações']
 icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎','↔']
@@ -1271,21 +1387,36 @@ elif page in ['Clientes','Credores']:
             st.session_state.person_revision=st.session_state.get('person_revision',0)+1
             st.rerun()
     if kind!='cliente' or st.session_state.get('client_new_open',False):
-        with st.form('person_'+kind+'_'+str(st.session_state.get('person_revision',0))):
+        revision=str(st.session_state.get('person_revision',0))
+        prefix='new_client_'+revision
+        # O cadastro de clientes usa widgets fora de st.form para permitir
+        # on_change no CEP sem perder dados já digitados. O formulário de credores é mantido.
+        with (st.container() if kind=='cliente' else st.form('person_'+kind+'_'+revision)):
             st.subheader('Novo cadastro')
             a,b=st.columns(2)
-            name=a.text_input('Nome / razão social'); tax=b.text_input('CPF/CNPJ'); rg=a.text_input('RG'); city=b.text_input('Cidade / UF'); phone=a.text_input('Telefone'); email=b.text_input('E-mail'); address=st.text_area('Endereço completo'); qual=st.radio('Tipo de pessoa',['pessoa física','pessoa jurídica de direito privado'],horizontal=True,format_func=lambda x:'PESSOA FÍSICA' if x=='pessoa física' else 'PESSOA JURÍDICA')
+            if kind=='cliente':
+                name=a.text_input('Nome / razão social',key=prefix+'_name')
+                tax=b.text_input('CPF/CNPJ',key=prefix+'_tax')
+                rg=a.text_input('RG',key=prefix+'_rg')
+                phone=b.text_input('Telefone',key=prefix+'_phone')
+                email=st.text_input('E-mail',key=prefix+'_email')
+                qual=st.radio('Tipo de pessoa',['pessoa física','pessoa jurídica de direito privado'],horizontal=True,format_func=lambda x:'PESSOA FÍSICA' if x=='pessoa física' else 'PESSOA JURÍDICA',key=prefix+'_qual')
+                endereco_fields=campos_endereco_novo_cliente(prefix)
+                # A validação de CEP só é impeditiva no momento de cadastrar.
+                try: address,city=montar_endereco_cliente(*endereco_fields)
+                except ValueError: address=city=''
+            else:
+                name=a.text_input('Nome / razão social'); tax=b.text_input('CPF/CNPJ'); rg=a.text_input('RG'); city=b.text_input('Cidade / UF'); phone=a.text_input('Telefone'); email=b.text_input('E-mail'); address=st.text_area('Endereço completo'); qual=st.radio('Tipo de pessoa',['pessoa física','pessoa jurídica de direito privado'],horizontal=True,format_func=lambda x:'PESSOA FÍSICA' if x=='pessoa física' else 'PESSOA JURÍDICA')
             files=[]
             limit=income=workplace=guarantee=None
             if kind=='cliente':
                 st.subheader('Informações financeiras')
-                a,b=st.columns(2); limit=a.number_input('Limite (R$)',min_value=0.0,value=None,step=100.0); income=b.number_input('Renda mensal (R$)',min_value=0.0,value=None,step=100.0)
-                workplace=st.text_input('Local de trabalho'); guarantee=st.text_area('Garantia')
-                files=attachment_inputs('new_'+str(st.session_state.get('person_revision',0)))
-            if kind=='cliente':
+                a,b=st.columns(2); limit=a.number_input('Limite (R$)',min_value=0.0,value=None,step=100.0,key=prefix+'_limit'); income=b.number_input('Renda mensal (R$)',min_value=0.0,value=None,step=100.0,key=prefix+'_income')
+                workplace=st.text_input('Local de trabalho',key=prefix+'_workplace'); guarantee=st.text_area('Garantia',key=prefix+'_guarantee')
+                files=attachment_inputs('new_'+revision)
                 save_col,cancel_col=st.columns(2)
-                save_new=save_col.form_submit_button('CADASTRAR',type='primary')
-                cancel_new=cancel_col.form_submit_button('CANCELAR')
+                save_new=save_col.button('CADASTRAR',type='primary',key=prefix+'_save')
+                cancel_new=cancel_col.button('CANCELAR',key=prefix+'_cancel')
             else:
                 save_new=st.form_submit_button('Cadastrar')
                 cancel_new=False
@@ -1294,6 +1425,9 @@ elif page in ['Clientes','Credores']:
                 st.session_state.person_revision=st.session_state.get('person_revision',0)+1
                 st.rerun()
             if save_new:
+                if kind=='cliente':
+                    try: cep_digits(endereco_fields[0])
+                    except ValueError as exc: st.error(str(exc)); st.stop()
                 if not all([name.strip(),tax.strip(),address.strip(),city.strip()]): st.error('Preencha os campos essenciais.')
                 else:
                     try: validate_files(files)
