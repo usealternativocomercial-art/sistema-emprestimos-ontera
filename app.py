@@ -36,6 +36,15 @@ h1,h2,h3 {color:#142b49;letter-spacing:-.025em;}
 [data-testid="stSidebar"] .stButton button[kind="primary"] {background:#347bb0;}
 .block-container {padding-top:3rem;max-width:1440px;}
 
+/* O aviso de limite tem som, mas nao deve ocupar espaco com um player. */
+.st-key-aviso_limite_emprestimo [data-testid="stElementContainer"]:has(audio),
+.st-key-aviso_limite_emprestimo .element-container:has(audio),
+.st-key-aviso_limite_emprestimo [data-testid="stAudio"],
+.st-key-aviso_limite_emprestimo audio {
+    display:none !important;
+}
+
+
 /* Overlay follows Streamlit's own running-state indicator. */
 @keyframes loading-hourglass {0%,35% {transform:rotate(0deg);} 65%,100% {transform:rotate(180deg);}}
 body:has([data-testid="stStatusWidget"] [data-testid="stStatusWidgetRunningIcon"])::before,
@@ -181,7 +190,7 @@ def consultar_getbyte_nome(cpf):
         response=requests.post(
             'https://gateway.getbyte.co/api/v1/cpf/basico',
             headers={'Authorization':'Bearer '+key,'Accept':'application/json',
-                     'Content-Type':'application/json','User-Agent':'ONTERA/3.6.12'},
+                     'Content-Type':'application/json','User-Agent':'ONTERA/3.6.13'},
             json={'cpf':digits},timeout=(5,20),allow_redirects=False)
     except requests.RequestException:
         # Não repetir automaticamente: uma falha de transporte pode ocorrer depois da cobrança.
@@ -272,7 +281,7 @@ def buscar_endereco_cep(cep):
         raise ValueError('INFORME O CEP.')
     try:
         req=Request(f'https://viacep.com.br/ws/{digits}/json/',
-                    headers={'User-Agent':'ONTERA/3.6.12','Accept':'application/json'})
+                    headers={'User-Agent':'ONTERA/3.6.13','Accept':'application/json'})
         with urlopen(req,timeout=7) as response:
             payload=json.loads(response.read(65536))
         if not isinstance(payload,dict):
@@ -1358,7 +1367,7 @@ def mostrar_aviso_limite(client_id, principal, limit):
     acknowledged=state.get('loan_form_limit_ack')==token
     registered=Decimal(token[2]) if token[2] is not None else None
     capital=Decimal(token[1])
-    with st.container(border=True):
+    with st.container(border=True,key='aviso_limite_emprestimo'):
         st.error('ATENÇÃO — CLIENTE SEM LIMITE SUFICIENTE' if registered is not None
                  else 'ATENÇÃO — CLIENTE SEM LIMITE CADASTRADO')
         a,b,c=st.columns(3)
@@ -1717,7 +1726,7 @@ def consultar_getbyte_scpc(cpf):
     try:
         response=requests.post(SCPC_URL,
             headers={'Authorization':'Bearer '+key,'Accept':'application/json',
-                     'Content-Type':'application/json','User-Agent':'ONTERA/3.6.12'},
+                     'Content-Type':'application/json','User-Agent':'ONTERA/3.6.13'},
             json={'cpf':cpf},timeout=(5,30),allow_redirects=False)
     except requests.RequestException:
         raise ScpcConsultaErro('NÃO FOI POSSÍVEL CONFIRMAR A CONSULTA. VERIFIQUE O CONSUMO NO PAINEL GETBYTE ANTES DE REPETIR.') from None
@@ -2007,7 +2016,7 @@ def consultas_credito_page(ready):
 
 
 scpc_ready=preparar_scpc()
-st.sidebar.title('Sistema • V3.6.12 WEB')
+st.sidebar.title('Sistema • V3.6.13 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas','Renegociações',SCPC_PAGE]
 icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎','↔','⌕']
