@@ -181,7 +181,7 @@ def consultar_getbyte_nome(cpf):
         response=requests.post(
             'https://gateway.getbyte.co/api/v1/cpf/basico',
             headers={'Authorization':'Bearer '+key,'Accept':'application/json',
-                     'Content-Type':'application/json','User-Agent':'ONTERA/3.6.11'},
+                     'Content-Type':'application/json','User-Agent':'ONTERA/3.6.12'},
             json={'cpf':digits},timeout=(5,20),allow_redirects=False)
     except requests.RequestException:
         # Não repetir automaticamente: uma falha de transporte pode ocorrer depois da cobrança.
@@ -272,7 +272,7 @@ def buscar_endereco_cep(cep):
         raise ValueError('INFORME O CEP.')
     try:
         req=Request(f'https://viacep.com.br/ws/{digits}/json/',
-                    headers={'User-Agent':'ONTERA/3.6.11','Accept':'application/json'})
+                    headers={'User-Agent':'ONTERA/3.6.12','Accept':'application/json'})
         with urlopen(req,timeout=7) as response:
             payload=json.loads(response.read(65536))
         if not isinstance(payload,dict):
@@ -369,24 +369,58 @@ def campos_endereco_novo_cliente(prefix):
     uf=c.text_input('UF',key=prefix+'_uf',max_chars=2)
     return cep,rua,numero,complemento,bairro,cidade,uf
 
+ANALYSIS_ATTACHMENT_CATEGORY='RELATÓRIO DE ANÁLISE'
+
 def attachment_inputs(key):
     docs=st.file_uploader('ANEXAR DOCUMENTOS',type=['pdf','png','jpg','jpeg'],accept_multiple_files=True,key=key+'_docs')
     photo=st.file_uploader('ANEXAR SELFIE',type=['png','jpg','jpeg'],key=key+'_photo')
-    return [('DOCUMENTO',f) for f in docs]+[('SELFIE',f) for f in [photo] if f is not None]
+    reports=st.file_uploader('ANEXAR RELATÓRIO DE ANÁLISE (PDF)',type=['pdf'],accept_multiple_files=True,
+                            key=key+'_analysis_pdf',help='RELATÓRIOS VINCULADOS EXCLUSIVAMENTE A ESTE CLIENTE. ATÉ 10 MB POR PDF.')
+    return ([('DOCUMENTO',f) for f in docs]+[('SELFIE',f) for f in [photo] if f is not None]
+            +[(ANALYSIS_ATTACHMENT_CATEGORY,f) for f in reports])
+
 def validate_files(files):
     from PIL import Image
     for category,f in files:
         raw=f.getvalue()
         if not raw or len(raw)>10*1024*1024: raise ValueError('ARQUIVO VAZIO OU SUPERIOR A 10 MB.')
+        if category==ANALYSIS_ATTACHMENT_CATEGORY:
+            # PDF do relatório não pode ser uma imagem apenas renomeada.
+            from pypdf import PdfReader
+            from pathlib import PurePath
+            if PurePath(str(f.name)).suffix.lower()!='.pdf' or not raw.startswith(b'%PDF-'):
+                raise ValueError('RELATÓRIO DE ANÁLISE: ENVIE UM PDF VÁLIDO.')
+            try:
+                reader=PdfReader(BytesIO(raw),strict=False)
+                if not reader.is_encrypted and len(reader.pages)<1:
+                    raise ValueError()
+            except Exception:
+                raise ValueError('RELATÓRIO DE ANÁLISE: PDF INVÁLIDO OU CORROMPIDO.') from None
+            continue
         if f.type=='application/pdf' and category=='DOCUMENTO' and raw.startswith(b'%PDF-'): continue
         try:
             with Image.open(BytesIO(raw)) as im:
                 if im.format not in ('JPEG','PNG'): raise ValueError()
                 im.verify()
         except Exception: raise ValueError('IMAGEM INVÁLIDA.')
+
 def save_files(conn,person,files):
     for category,f in files:
-        conn.execute('INSERT INTO client_attachments(person,category,filename,mime,content) VALUES (%s,%s,%s,%s,%s)',(person,category,Path(f.name).name,f.type,f.getvalue()))
+        mime='application/pdf' if category==ANALYSIS_ATTACHMENT_CATEGORY else f.type
+        filename=Path(str(f.name).replace(chr(92),'/')).name
+        conn.execute('INSERT INTO client_attachments(person,category,filename,mime,content) VALUES (%s,%s,%s,%s,%s)',(person,category,filename,mime,f.getvalue()))
+
+def show_client_attachment(person_id,att):
+    if st.checkbox(att['category']+' — '+att['filename'],key='att_'+str(att['id'])):
+        found=query('SELECT content FROM client_attachments WHERE id=%s AND person=%s',(att['id'],person_id))
+        if not found:
+            st.warning('ANEXO NÃO ENCONTRADO. ATUALIZE A PÁGINA.')
+            return
+        raw=bytes(found[0]['content'])
+        if att['category']=='SELFIE': st.image(raw,width=220)
+        st.download_button('BAIXAR RELATÓRIO PDF' if att['category']==ANALYSIS_ATTACHMENT_CATEGORY else 'BAIXAR ARQUIVO',
+                           raw,att['filename'],mime=att['mime'],key='dlatt_'+str(att['id']))
+
 def upper_frame(df):
     return df.rename(columns=lambda x:str(x).upper()).map(lambda x:x.upper() if isinstance(x,str) else x.strftime('%d/%m/%Y') if isinstance(x,date) else x)
 VIEW='''SELECT i.*, p.name AS cliente, c.name AS credor, COALESCE(s.paid,0) AS pago, COALESCE(s.charges,0) AS encargos, COALESCE(s.discount,0) AS desconto, i.capital+i.interest-COALESCE(s.paid,0)+COALESCE(s.charges,0)-COALESCE(s.discount,0) AS saldo_original, CASE WHEN old.new_loan IS NOT NULL AND (i.capital+i.interest-COALESCE(s.paid,0)+COALESCE(s.charges,0)-COALESCE(s.discount,0))>0 THEN 0 ELSE i.capital+i.interest-COALESCE(s.paid,0)+COALESCE(s.charges,0)-COALESCE(s.discount,0) END AS saldo, (old.new_loan IS NOT NULL AND (i.capital+i.interest-COALESCE(s.paid,0)+COALESCE(s.charges,0)-COALESCE(s.discount,0))>0) AS renegotiated, (rn.new_loan IS NOT NULL) AS is_agreement FROM installments i JOIN loans l ON l.id=i.loan AND NOT EXISTS (SELECT 1 FROM renegotiations pending WHERE pending.new_loan=l.id AND pending.state<>'ATIVADA') LEFT JOIN renegotiations rn ON rn.new_loan=l.id LEFT JOIN renegotiations old ON old.source_loan=l.id AND old.state='ATIVADA' JOIN people p ON p.id=l.client JOIN people c ON c.id=l.creditor LEFT JOIN (SELECT installment,SUM(amount) paid,SUM(charges) charges,SUM(discount) discount FROM payments WHERE NOT reversed GROUP BY installment) s ON s.installment=i.id'''
@@ -1262,6 +1296,91 @@ def filter_debtor_records(records, name='', document='', *, name_key='name', tax
     candidates=[{'name':r.get(name_key),'tax':r.get(tax_key),'record':r} for r in records]
     return [r['record'] for r in filter_client_records(candidates,name,document)]
 
+# Confirmação de limite: a autorização só vale para a versão atual do rascunho.
+def loan_limit_token(client_id, principal, limit):
+    """None significa que o capital está dentro de um limite cadastrado."""
+    if principal is None:
+        return None
+    capital=dec(principal)
+    registered=dec(limit) if limit is not None else None
+    if registered is not None and capital<=registered:
+        return None
+    return (int(client_id),str(capital),str(registered) if registered is not None else None)
+
+
+def reset_loan_limit_ack():
+    st.session_state.pop('loan_form_limit_ack',None)
+    st.session_state.pop('loan_form_limit_alerted',None)
+
+
+def confirm_loan_limit(token):
+    # Callback antes do rerun: preserva todos os demais campos do contrato.
+    st.session_state['loan_form_limit_ack']=token
+
+
+def loan_limit_acknowledged(client_id, principal, limit):
+    token=loan_limit_token(client_id,principal,limit)
+    return token is None or st.session_state.get('loan_form_limit_ack')==token
+
+
+def loan_limit_alarm():
+    """Alarme funcional de dois bipes breves, gerado em memória (sem dependências)."""
+    import math,struct,wave
+    sample_rate=16000
+    output=BytesIO()
+    samples=bytearray()
+    for length,sound in ((.19,True),(.09,False),(.19,True),(.07,False)):
+        count=int(sample_rate*length)
+        for i in range(count):
+            envelope=min(1.0,i/(sample_rate*.015),(count-1-i)/(sample_rate*.025))
+            amplitude=0.18*envelope if sound else 0
+            sample=int(32767*amplitude*math.sin(2*math.pi*880*i/sample_rate))
+            samples.extend(struct.pack('<h',sample))
+    with wave.open(output,'wb') as writer:
+        writer.setnchannels(1); writer.setsampwidth(2); writer.setframerate(sample_rate)
+        writer.writeframes(samples)
+    return output.getvalue()
+
+
+def mostrar_aviso_limite(client_id, principal, limit):
+    """O aviso é exibido já no preenchimento do capital, antes de gravar."""
+    state=st.session_state
+    token=loan_limit_token(client_id,principal,limit)
+    if token is None:
+        reset_loan_limit_ack()
+        if limit is not None:
+            st.caption('LIMITE CADASTRADO: R$ '+money(dec(limit)))
+        else:
+            st.caption('LIMITE CADASTRADO: NÃO INFORMADO')
+        return True
+    if state.get('loan_form_limit_ack')!=token:
+        state.pop('loan_form_limit_ack',None)
+    acknowledged=state.get('loan_form_limit_ack')==token
+    registered=Decimal(token[2]) if token[2] is not None else None
+    capital=Decimal(token[1])
+    with st.container(border=True):
+        st.error('ATENÇÃO — CLIENTE SEM LIMITE SUFICIENTE' if registered is not None
+                 else 'ATENÇÃO — CLIENTE SEM LIMITE CADASTRADO')
+        a,b,c=st.columns(3)
+        a.metric('LIMITE CADASTRADO','R$ '+money(registered) if registered is not None else 'NÃO INFORMADO')
+        b.metric('CAPITAL SOLICITADO','R$ '+money(capital))
+        c.metric('VALOR EXCEDENTE','R$ '+money(capital-registered) if registered is not None else 'NÃO CALCULÁVEL')
+        if acknowledged:
+            st.success('CIÊNCIA REGISTRADA PARA ESTE VALOR. VOCÊ PODE PROSSEGUIR COM O CONTRATO, SE NÃO HOUVER OUTROS BLOQUEIOS.')
+        else:
+            st.warning('CONFIRME QUE ESTÁ CIENTE PARA LIBERAR A EFETIVAÇÃO DESTE EMPRÉSTIMO.')
+            first_alert=state.get('loan_form_limit_alerted')!=token
+            state['loan_form_limit_alerted']=token
+            try:
+                st.audio(loan_limit_alarm(),format='audio/wav',autoplay=first_alert,loop=False)
+            except Exception:
+                # Um bloqueio de reprodução ou falha no dispositivo nunca libera o contrato.
+                st.caption('AVISO SONORO INDISPONÍVEL. CONFIRA O AVISO VISUAL.')
+            st.button('ESTOU CIENTE — LIBERAR EMPRÉSTIMO',key='loan_form_limit_confirm',type='primary',
+                      on_click=confirm_loan_limit,args=(token,))
+    return acknowledged
+
+
 def clear_loan_form(include_search=False):
     # Reset the draft whenever a different debtor is searched/selected.
     prefixes=('loan_form_','manual_due_','manual_value_')
@@ -1598,7 +1717,7 @@ def consultar_getbyte_scpc(cpf):
     try:
         response=requests.post(SCPC_URL,
             headers={'Authorization':'Bearer '+key,'Accept':'application/json',
-                     'Content-Type':'application/json','User-Agent':'ONTERA/3.6.11'},
+                     'Content-Type':'application/json','User-Agent':'ONTERA/3.6.12'},
             json={'cpf':cpf},timeout=(5,30),allow_redirects=False)
     except requests.RequestException:
         raise ScpcConsultaErro('NÃO FOI POSSÍVEL CONFIRMAR A CONSULTA. VERIFIQUE O CONSUMO NO PAINEL GETBYTE ANTES DE REPETIR.') from None
@@ -1888,7 +2007,7 @@ def consultas_credito_page(ready):
 
 
 scpc_ready=preparar_scpc()
-st.sidebar.title('Sistema • V3.6.11 WEB')
+st.sidebar.title('Sistema • V3.6.12 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas','Renegociações',SCPC_PAGE]
 icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎','↔','⌕']
@@ -2043,12 +2162,17 @@ elif page in ['Clientes','Credores']:
                     if st.button('CONSULTA SCPC',key=f"scpc_client_{person['id']}",disabled=not scpc_ready,
                                  help='ABRIR CONSULTAS DE CRÉDITO DESTE CLIENTE.'):
                         abrir_scpc(person['id'])
+                attachments=query('SELECT id,category,filename,mime FROM client_attachments WHERE person=%s ORDER BY id',(person['id'],))
                 st.markdown('**DOCUMENTOS E SELFIES**')
-                for att in query('SELECT id,category,filename,mime FROM client_attachments WHERE person=%s ORDER BY id',(person['id'],)):
-                    if st.checkbox(att['category']+' — '+att['filename'],key='att_'+str(att['id'])):
-                        raw=query('SELECT content FROM client_attachments WHERE id=%s AND person=%s',(att['id'],person['id']))[0]['content']
-                        if att['category']=='SELFIE': st.image(bytes(raw),width=220)
-                        st.download_button('BAIXAR ARQUIVO',bytes(raw),att['filename'],mime=att['mime'],key='dlatt_'+str(att['id']))
+                for att in attachments:
+                    if att['category']!=ANALYSIS_ATTACHMENT_CATEGORY:
+                        show_client_attachment(person['id'],att)
+                st.markdown('**RELATÓRIOS DE ANÁLISE**')
+                report_attachments=[att for att in attachments if att['category']==ANALYSIS_ATTACHMENT_CATEGORY]
+                if not report_attachments:
+                    st.caption('NENHUM RELATÓRIO DE ANÁLISE ANEXADO.')
+                for att in report_attachments:
+                    show_client_attachment(person['id'],att)
                 with st.form('attachments_'+str(person['id'])):
                     extra=attachment_inputs('existing_'+str(person['id'])+'_'+str(st.session_state.get('attachment_rev',0)))
                     if st.form_submit_button('SALVAR ANEXOS'):
@@ -2084,13 +2208,15 @@ elif page=='Empréstimos':
         filter_debtor_records([],document=document)
     except ValueError:
         st.warning('CPF/CNPJ DO CLIENTE INVÁLIDO. CORRIJA O CADASTRO ANTES DE EMITIR O EMPRÉSTIMO.'); st.stop()
-    document_matches=query("SELECT id FROM people WHERE kind='cliente' AND regexp_replace(tax, '[^0-9]', '', 'g')=regexp_replace(%s, '[^0-9]', '', 'g')",(document,))
+    document_matches=query("SELECT id,credit_limit FROM people WHERE kind='cliente' AND regexp_replace(tax, '[^0-9]', '', 'g')=regexp_replace(%s, '[^0-9]', '', 'g')",(document,))
     if len(document_matches)!=1 or document_matches[0]['id']!=p['id']:
         st.warning('CLIENTE NÃO LOCALIZADO OU CPF/CNPJ DUPLICADO. CONFIRA O CADASTRO.'); st.stop()
     creditors=query("SELECT * FROM people WHERE kind='credor'")
     if not creditors: st.warning('CADASTRE UM CREDOR PRIMEIRO.'); st.stop()
     c=st.selectbox('CREDOR',creditors,format_func=lambda x:x['name'].upper(),index=None,key='loan_form_creditor')
-    principal=st.number_input('CAPITAL EMPRESTADO (R$)',min_value=0.01,value=None,step=0.01,format='%.2f',key='loan_form_principal')
+    credit_limit=document_matches[0].get('credit_limit')
+    principal=st.number_input('CAPITAL EMPRESTADO (R$)',min_value=0.01,value=None,step=0.01,format='%.2f',key='loan_form_principal',on_change=reset_loan_limit_ack)
+    limit_confirmed=mostrar_aviso_limite(p['id'],principal,credit_limit)
     financed=st.number_input('TOTAL FINANCIADO (R$)',min_value=0.01,value=None,step=0.01,format='%.2f',key='loan_form_financed')
     n=st.number_input('QUANTIDADE DE PARCELAS',min_value=1,max_value=360,value=None,step=1,key='loan_form_n')
     issued=st.date_input('EMISSÃO/LIBERAÇÃO',value=None,format='DD/MM/YYYY',key='loan_form_issued')
@@ -2134,17 +2260,29 @@ elif page=='Empréstimos':
     if plan_error: st.error(plan_error)
     overdue=query("SELECT * FROM ("+VIEW+" WHERE regexp_replace(p.tax, '[^0-9]', '', 'g')=regexp_replace(%s, '[^0-9]', '', 'g')) AS debt WHERE due<%s AND saldo>0",(p['tax'],today_br()))
     if overdue: st.error('EMPRÉSTIMO BLOQUEADO: CLIENTE POSSUI DÉBITOS VENCIDOS. SALDO VENCIDO: R$ '+money(sum(x['saldo'] for x in overdue)))
-    if st.button('Efetivar empréstimo',disabled=bool(overdue) or bool(plan_error)):
+    if st.button('Efetivar empréstimo',disabled=bool(overdue) or bool(plan_error) or not limit_confirmed):
         if plan_error: st.error(plan_error)
+        elif not limit_confirmed or not loan_limit_acknowledged(p['id'],principal,credit_limit):
+            st.warning('CONFIRME O AVISO DE LIMITE ANTES DE EFETIVAR O EMPRÉSTIMO.')
+        elif overdue:
+            st.error('EMPRÉSTIMO BLOQUEADO: CLIENTE POSSUI DÉBITOS VENCIDOS.')
         else:
             with db() as conn:
-                conn.execute('SELECT id FROM people WHERE id=%s FOR UPDATE',(p['id'],))
+                latest=conn.execute("SELECT id,tax,credit_limit FROM people WHERE id=%s AND kind='cliente' FOR UPDATE",(p['id'],)).fetchone()
+                import re
+                if not latest or re.sub(r'[^0-9]','',str(latest['tax'] or ''))!=re.sub(r'[^0-9]','',p['tax']):
+                    st.error('CADASTRO ALTERADO OU NÃO LOCALIZADO. PESQUISE O CLIENTE NOVAMENTE.'); st.stop()
+                # Revalidar o limite real na transação: alterações em outro acesso não são ignoradas.
+                if not loan_limit_acknowledged(p['id'],principal,latest['credit_limit']):
+                    reset_loan_limit_ack()
+                    st.rerun()
                 if conn.execute("SELECT 1 FROM ("+VIEW+" WHERE regexp_replace(p.tax, '[^0-9]', '', 'g')=regexp_replace(%s, '[^0-9]', '', 'g')) AS debt WHERE due<%s AND saldo>0 LIMIT 1",(p['tax'],today_br())).fetchone():
                     st.error('EMPRÉSTIMO BLOQUEADO: CLIENTE POSSUI DÉBITOS VENCIDOS.'); st.stop()
                 code=secrets.randbelow(900000)+100000
                 while conn.execute('SELECT id FROM loans WHERE id=%s',(code,)).fetchone(): code=secrets.randbelow(900000)+100000
                 conn.execute('INSERT INTO loans VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)',(code,p['id'],c['id'],dec(principal),rate,method,freq,issued,mode,penalty,mora))
                 for i,d,a,b in plan: conn.execute('INSERT INTO installments(loan,number,due,capital,interest) VALUES (%s,%s,%s,%s,%s)',(code,i,d,a,b))
+            reset_loan_limit_ack()
             st.session_state['loan_reset_pending']=True
             st.session_state['contract_saved']=code
             st.session_state['plan_revision']=st.session_state.get('plan_revision',0)+1
