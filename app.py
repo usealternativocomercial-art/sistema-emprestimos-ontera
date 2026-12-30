@@ -2116,6 +2116,23 @@ def infinitepay_page():
                 if event.get('message'):
                     if event['state']=='REVISAR': st.warning(event['message'])
                     else: st.caption(event['message'])
+            if ch['state']=='REVISAR' and not ch.get('url') and not expired and not events and not ch.get('payment_id'):
+                with st.container(border=True):
+                    st.warning('EMISSÃO INCERTA: NÃO GERE OUTRO LINK. SOLICITE À INFINITEPAY A CONFIRMAÇÃO DO LINK ORIGINAL DESTA REFERÊNCIA, VALOR, CONTA E VALIDADE. A API NÃO POSSUI CONSULTA DE LINK APENAS PELA REFERÊNCIA.')
+                    st.code(order,language=None)
+                    st.caption('UTILIZE ESTA OPÇÃO SOMENTE QUANDO O SUPORTE DA INFINITEPAY CONFIRMAR O LINK ORIGINAL, A MESMA REFERÊNCIA, O WEBHOOK CONFIGURADO E QUE A COBRANÇA CONTINUA VÁLIDA, SEM PAGAMENTO.')
+                    recovered_url=st.text_input('LINK ORIGINAL CONFIRMADO PELA INFINITEPAY',key='ip_rec_url_'+order)
+                    recovered_ref=st.text_input('REPITA A REFERÊNCIA DA COBRANÇA CONFIRMADA',key='ip_rec_ref_'+order)
+                    confirmed=st.checkbox('O SUPORTE CONFIRMOU A REFERÊNCIA, O CREDOR, O VALOR, A VALIDADE, O WEBHOOK E A AUSÊNCIA DE PAGAMENTO.',key='ip_rec_ok_'+order)
+                    if st.button('RECUPERAR LINK EXISTENTE — SEM NOVA EMISSÃO',key='ip_rec_'+order,disabled=not(cfg.can_issue and confirmed and recovered_url.strip() and recovered_ref.strip())):
+                        try:
+                            ip.recover_existing_link(db,cfg,order,recovered_url.strip(),recovered_ref.strip())
+                        except ip.IntegrationError as exc:
+                            st.warning(str(exc))
+                        except Exception:
+                            st.error('RECUPERAÇÃO NÃO CONFIRMADA. CONSULTE O HISTÓRICO.')
+                        else:
+                            st.rerun()
             if not ch.get('payment_id') and ch['state']!='ENCERRADA':
                 with st.container(border=True):
                     st.caption('SE O AVISO DO BANCO NÃO CHEGOU, INFORME O TRANSACTION NSU E O SLUG DA FATURA OBTIDOS NO COMPROVANTE/RETORNO DA INFINITEPAY. A CONSULTA NÃO CONFIRMA ESTORNOS.')
@@ -2144,7 +2161,7 @@ def infinitepay_page():
 
 
 scpc_ready=preparar_scpc()
-st.sidebar.title('Sistema • V3.7.0 WEB')
+st.sidebar.title('Sistema • V3.7.1 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas','Renegociações',SCPC_PAGE,'Cobranças PIX']
 icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎','↔','⌕','＄']

@@ -90,13 +90,58 @@ def secure_base(value):
         pass
     return ""
 
+CHECKOUT_HOSTS = frozenset(("checkout.infinitepay.io","buy.infinitepay.io"))
+
 def checkout_url(value):
+    if not isinstance(value,str) or not 1<=len(value)<=4096 or any(ord(c)<=32 or ord(c)==127 for c in value) or "\\" in value:
+        return False
     try:
-        x=urlsplit(str(value))
-        return x.scheme=="https" and x.hostname=="buy.infinitepay.io" and x.username is None and x.password is None and x.port in (None,443) and bool(x.path.strip('/'))
+        x=urlsplit(value)
+        return (x.scheme=="https" and x.hostname in CHECKOUT_HOSTS
+                and x.username is None and x.password is None
+                and x.port in (None,443) and bool(x.path.strip('/')))
     except ValueError:
         return False
 
+def api_error_detail(data, code=None):
+    """Diagnostic with fixed safe labels only. Never expose bank response,
+    credentials, URL, webhook secret, customer data, or echoed request."""
+    text=" ".join(str(data.get(k,""))[:800] for k in ("message","error","code","error_code","detail","errors")).lower() if isinstance(data,dict) else ""
+    prefix=f"HTTP {code} — " if code else "API — "
+    if "external_checkout_not_enabled" in text or "external checkout is not enabled" in text:
+        return prefix+"CHECKOUT INTEGRADO NÃO HABILITADO NA CONTA."
+    if code==401:
+        return prefix+"AUTENTICAÇÃO RECUSADA. CONFIRA A API KEY."
+    if code==403:
+        return prefix+"ACESSO RECUSADO. CONFIRA SE A INFINITETAG E A API KEY PERTENCEM À MESMA CONTA E SE O CHECKOUT ESTÁ HABILITADO."
+    if "api_key" in text or "api key" in text or "x-api-key" in text:
+        return prefix+"CONFIRA A CHAVE E AS PERMISSÕES DA API."
+    fields={"handle":"INFINITETAG","valid_until":"VALIDADE DO LINK","payment_methods_enabled":"MEIOS DE PAGAMENTO","single_payment":"PAGAMENTO ÚNICO","require_delivery_address":"ENDEREÇO DE ENTREGA","order_nsu":"REFERÊNCIA DA COBRANÇA","webhook":"ENDEREÇO DO RECEPTOR","price":"VALOR DA COBRANÇA","description":"DESCRIÇÃO","items":"ITENS"}
+    for key, label in fields.items():
+        if key in text:
+            return prefix+"A API INDICOU O CAMPO "+label+". CONFIRA A VALIDAÇÃO COM O SUPORTE."
+    if code==429:
+        return prefix+"LIMITE DE REQUISIÇÕES. NÃO REPITA SEM CONFERIR."
+    if code and 500<=code<=599:
+        return prefix+"INSTABILIDADE DO SERVIÇO; CRIAÇÃO NÃO CONFIRMADA."
+    if code in (400,422):
+        return prefix+"DADOS DA EMISSÃO RECUSADOS OU INVÁLIDOS. CONFERIR COM O SUPORTE."
+    return prefix+"RESPOSTA NÃO CONFIRMADA. CONFIRA O PAINEL."
+
+def extract_checkout_link(response):
+    if not isinstance(response,dict):
+        raise IntegrationError("RESPOSTA INESPERADA DA API.")
+    if response.get("success") is False:
+        raise IntegrationError(api_error_detail(response))
+    links={response[k] for k in ("checkout_url","link","url") if isinstance(response.get(k),str) and checkout_url(response[k])}
+    if len(links)==1:
+        return links.pop()
+    if len(links)>1:
+        raise IntegrationError("A API DEVOLVEU LINKS DIFERENTES; CONFERÊNCIA NECESSÁRIA.")
+    if any(k in response for k in ("checkout_url","link","url")):
+        raise IntegrationError("A API DEVOLVEU UM LINK COM FORMATO OU DOMÍNIO NÃO RECONHECIDO.")
+    raise IntegrationError("A API NÃO DEVOLVEU CHECKOUT_URL, LINK OU URL.")
+    
 class Settings:
     def __init__(self, cfg):
         self.enabled = str(cfg("INFINITEPAY_ENABLED")).lower().strip() == "true"
@@ -130,7 +175,14 @@ def http_json(url, *, payload=None, headers=None, timeout=15):
                 raise IntegrationError("RESPOSTA INESPERADA.")
             return value
     except HTTPError as e:
-        raise IntegrationError(f"INFINITEPAY/SERVIÇO RESPONDEU HTTP {e.code}.") from None
+        try:
+            raw=e.read(16385)
+            detail=json.loads(raw) if len(raw)<=16384 else {}
+        except (OSError,ValueError):
+            detail={}
+        finally:
+            e.close()
+        raise IntegrationError(api_error_detail(detail,e.code)) from None
     except (URLError,TimeoutError,OSError,ValueError):
         raise IntegrationError("COMUNICAÇÃO NÃO CONFIRMADA. NÃO REPITA A EMISSÃO SEM CONFERIR O PAINEL.") from None
 
@@ -187,14 +239,13 @@ def create_charge(db, settings, installment, expected_cents):
           (order,installment,settings.tax,settings.handle,value,now()+timedelta(hours=24))).fetchone()
     try:
         out=http_json(API+"/links",payload=payload_for_charge(charge,settings,r["loan"],r["number"]),headers={"X-Api-Key":settings.key})
-        url=out.get("url")
-        if not isinstance(url,str) or not checkout_url(url):
-            raise IntegrationError("LINK NÃO CONFIRMADO PELA INFINITEPAY.")
-    except IntegrationError:
+        url=extract_checkout_link(out)
+    except IntegrationError as exc:
+        detail=str(exc)
         with db() as conn:
-            conn.execute("""UPDATE ontera_ip_charges SET state='REVISAR',message='EMISSÃO INCERTA. CONFERIR NO PAINEL; NÃO REEMITIR.',updated_at=now()
-              WHERE order_nsu=%s AND state='EMISSAO'""",(order,))
-        raise IntegrationError("EMISSÃO NÃO CONFIRMADA. A RESERVA FOI MANTIDA PARA EVITAR DUPLICIDADE.") from None
+            conn.execute("""UPDATE ontera_ip_charges SET state='REVISAR',message=%s,updated_at=now()
+              WHERE order_nsu=%s AND state='EMISSAO'""",("EMISSÃO INCERTA. "+detail+" CONFERIR O PAINEL; NÃO REEMITIR.",order))
+        raise IntegrationError("EMISSÃO NÃO CONFIRMADA. "+detail+" A RESERVA FOI MANTIDA PARA EVITAR DUPLICIDADE.") from None
     with db() as conn:
         conn.execute("""UPDATE ontera_ip_charges SET url=%s,state=CASE WHEN state='EMISSAO' THEN 'ABERTA' ELSE state END,
            updated_at=now() WHERE order_nsu=%s""",(url,order))
@@ -306,6 +357,38 @@ def process_one(db, settings):
            WHERE order_nsu=%s AND transaction_nsu=%s AND slug=%s""",
            ("APLICADO" if decision in ("APLICAR","JA_APLICADO") else "REVISAR",message,method,amt,*ids))
     return True
+
+def recover_existing_link(db, settings, order, url, confirmed_reference):
+    """Manual attachment of an already issued link confirmed by InfinitePay.
+    Does not issue a new charge and does not confirm payment.
+    """
+    if confirmed_reference.strip()!=order:
+        raise IntegrationError("A REFERÊNCIA INFORMADA NÃO CORRESPONDE À COBRANÇA.")
+    if not settings.can_issue or not checkout_url(url):
+        raise IntegrationError("LINK DE CHECKOUT INVÁLIDO OU INTEGRAÇÃO DESATIVADA.")
+    if not verify_receiver(db,settings):
+        raise IntegrationError("RECEPTOR WEBHOOK NÃO CONFIRMADO.")
+    # Same ordering as worker and create: installment, then charge, then events.
+    with db() as conn:
+        selected=conn.execute("SELECT installment FROM ontera_ip_charges WHERE order_nsu=%s",(order,)).fetchone()
+        if not selected:
+            raise IntegrationError("COBRANÇA NÃO ENCONTRADA.")
+        r=locked_balance(conn,selected["installment"])
+        row=conn.execute("SELECT * FROM ontera_ip_charges WHERE order_nsu=%s FOR UPDATE",(order,)).fetchone()
+        if not row or row["state"]!="REVISAR" or row["url"] or row["payment_id"] or row["expires_at"]<=now():
+            raise IntegrationError("APENAS EMISSÃO INCERTA, SEM LINK, NÃO EXPIRADA E SEM BAIXA PODE SER RECUPERADA.")
+        if not r or r["blocked"] or cents(r["balance"])!=row["amount_cents"] or row["handle"]!=settings.handle or row["creditor_tax"]!=settings.tax or digits(r["creditor_tax"])!=settings.tax:
+            raise IntegrationError("SALDO, CREDOR OU RENEGOCIAÇÃO ALTERADOS. RECUPERAÇÃO BLOQUEADA.")
+        if conn.execute("SELECT 1 FROM ontera_ip_events WHERE order_nsu=%s LIMIT 1",(order,)).fetchone():
+            raise IntegrationError("HÁ AVISO DE PAGAMENTO. CONFERÊNCIA MANUAL NECESSÁRIA.")
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,7371))",(url,))
+        if conn.execute("SELECT 1 FROM ontera_ip_charges WHERE url=%s AND order_nsu<>%s LIMIT 1",(url,order)).fetchone():
+            raise IntegrationError("LINK JÁ VINCULADO A OUTRA COBRANÇA.")
+        # Do not try to derive a link or independently infer bank ownership.
+        # The operator's confirmation of the existing exact reference is required.
+        conn.execute("""UPDATE ontera_ip_charges SET url=%s,state='ABERTA',
+            message='LINK EXISTENTE RECUPERADO APÓS CONFIRMAÇÃO DA REFERÊNCIA NO SUPORTE INFINITEPAY',
+            updated_at=now() WHERE order_nsu=%s""",(url,order))
 
 def close_unpaid_charge(db, order):
     # No remote cancellation endpoint. Require expiry plus operator confirmation
