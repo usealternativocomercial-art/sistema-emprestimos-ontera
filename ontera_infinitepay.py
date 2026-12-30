@@ -1,0 +1,320 @@
+"""ONTERA - InfinitePay Checkout, server-side only.
+No API call is made on import. All financial writes are transactional.
+"""
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from urllib.parse import urlsplit
+from urllib.request import Request, build_opener, HTTPRedirectHandler
+from urllib.error import HTTPError, URLError
+from zoneinfo import ZoneInfo
+import json
+import re
+import secrets
+
+API = "https://api.checkout.infinitepay.io"
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS ontera_ip_installation (singleton boolean PRIMARY KEY CHECK(singleton), marker text NOT NULL);
+CREATE TABLE IF NOT EXISTS ontera_ip_charges (
+    order_nsu text PRIMARY KEY,
+    installment bigint NOT NULL REFERENCES installments(id),
+    creditor_tax text NOT NULL,
+    handle text NOT NULL,
+    amount_cents bigint NOT NULL CHECK(amount_cents>=100),
+    state text NOT NULL CHECK(state IN ('EMISSAO','ABERTA','REVISAR','PAGA','ENCERRADA')),
+    url text,
+    expires_at timestamptz NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    transaction_nsu text UNIQUE,
+    payment_id bigint UNIQUE REFERENCES payments(id),
+    message text
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ontera_ip_one_active
+ON ontera_ip_charges(installment)
+WHERE state IN ('EMISSAO','ABERTA','REVISAR','PAGA');
+CREATE TABLE IF NOT EXISTS ontera_ip_events (
+    order_nsu text NOT NULL REFERENCES ontera_ip_charges(order_nsu),
+    transaction_nsu text NOT NULL,
+    slug text NOT NULL,
+    received_at timestamptz NOT NULL DEFAULT now(),
+    state text NOT NULL DEFAULT 'PENDENTE'
+      CHECK(state IN ('PENDENTE','REVISAR','APLICADO')),
+    attempts integer NOT NULL DEFAULT 0,
+    next_attempt timestamptz NOT NULL DEFAULT now(),
+    checked_at timestamptz,
+    capture_method text,
+    bank_amount bigint,
+    message text,
+    PRIMARY KEY(order_nsu,transaction_nsu,slug)
+);
+CREATE INDEX IF NOT EXISTS ontera_ip_events_pending
+ON ontera_ip_events(next_attempt) WHERE state='PENDENTE';
+"""
+# Recomputed under an installment lock, using exactly the legacy balance formula.
+BALANCE_SQL = """
+SELECT i.id,i.loan,i.number,i.due,c.tax AS creditor_tax,
+ i.capital+i.interest-COALESCE(s.paid,0)+COALESCE(s.charges,0)-COALESCE(s.discount,0) AS balance,
+ EXISTS(SELECT 1 FROM renegotiations r WHERE
+    (r.source_loan=i.loan AND r.state<>'CANCELADA') OR
+    (r.new_loan=i.loan AND r.state<>'ATIVADA')) AS blocked
+FROM installments i JOIN loans l ON l.id=i.loan JOIN people c ON c.id=l.creditor
+LEFT JOIN (SELECT SUM(amount) paid,SUM(charges) charges,SUM(discount) discount
+    FROM payments WHERE installment=%s AND NOT reversed) s ON true
+WHERE i.id=%s
+"""
+
+class IntegrationError(Exception):
+    pass
+
+def digits(value):
+    return re.sub(r'[^0-9]', '', str(value or ''))
+
+def now():
+    return datetime.now(timezone.utc)
+
+def today_br():
+    return datetime.now(ZoneInfo("America/Sao_Paulo")).date()
+
+def cents(value):
+    n = Decimal(value) * 100
+    if not n.is_finite() or n != n.to_integral_value():
+        raise IntegrationError("VALOR INVÁLIDO.")
+    return int(n)
+
+def secure_base(value):
+    try:
+        x=urlsplit(str(value).strip())
+        if x.scheme=="https" and x.hostname and x.username is None and x.password is None and not x.query and not x.fragment and x.path in ('','/') and x.port in (None,443):
+            return f"https://{x.hostname}"
+    except ValueError:
+        pass
+    return ""
+
+def checkout_url(value):
+    try:
+        x=urlsplit(str(value))
+        return x.scheme=="https" and x.hostname=="buy.infinitepay.io" and x.username is None and x.password is None and x.port in (None,443) and bool(x.path.strip('/'))
+    except ValueError:
+        return False
+
+class Settings:
+    def __init__(self, cfg):
+        self.enabled = str(cfg("INFINITEPAY_ENABLED")).lower().strip() == "true"
+        self.handle = str(cfg("INFINITEPAY_HANDLE") or "").strip().lstrip("$")
+        self.key = str(cfg("INFINITEPAY_API_KEY") or "").strip()
+        self.tax = digits(cfg("INFINITEPAY_CREDITOR_TAX"))
+        self.secret = str(cfg("INFINITEPAY_WEBHOOK_SECRET") or "").strip()
+        self.base = secure_base(cfg("INFINITEPAY_WEBHOOK_BASE_URL") or "")
+        self.ready = bool(re.fullmatch(r'[A-Za-z0-9_.-]{1,80}',self.handle) and self.key and len(self.tax) in (11,14) and re.fullmatch(r'[A-Za-z0-9_-]{32,128}',self.secret))
+    @property
+    def webhook_url(self):
+        return self.base + "/webhook/" + self.secret
+    @property
+    def can_issue(self):
+        return self.enabled and self.ready and bool(self.base)
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+def http_json(url, *, payload=None, headers=None, timeout=15):
+    data = json.dumps(payload, ensure_ascii=False).encode() if payload is not None else None
+    req = Request(url, data=data, headers={"Accept":"application/json","Content-Type":"application/json",**(headers or {})})
+    try:
+        with build_opener(NoRedirect()).open(req,timeout=timeout) as res:
+            raw=res.read(262145)
+            if len(raw)>262144:
+                raise IntegrationError("RESPOSTA ACIMA DO LIMITE.")
+            value=json.loads(raw)
+            if not isinstance(value,dict):
+                raise IntegrationError("RESPOSTA INESPERADA.")
+            return value
+    except HTTPError as e:
+        raise IntegrationError(f"INFINITEPAY/SERVIÇO RESPONDEU HTTP {e.code}.") from None
+    except (URLError,TimeoutError,OSError,ValueError):
+        raise IntegrationError("COMUNICAÇÃO NÃO CONFIRMADA. NÃO REPITA A EMISSÃO SEM CONFERIR O PAINEL.") from None
+
+def initialize(db):
+    with db() as conn:
+        conn.execute("SELECT pg_advisory_xact_lock(2707370)")
+        conn.execute(SCHEMA)
+        conn.execute("INSERT INTO ontera_ip_installation(singleton,marker) VALUES(true,%s) ON CONFLICT DO NOTHING",(secrets.token_hex(32),))
+
+def verify_receiver(db, settings):
+    if not settings.can_issue:
+        return False
+    # Only the configured service receives a shared credential. Redirects are disabled.
+    try:
+        with db() as conn:
+            marker=conn.execute("SELECT marker FROM ontera_ip_installation WHERE singleton").fetchone()["marker"]
+        r=http_json(settings.base+"/ready",headers={"Authorization":"Bearer "+settings.secret},timeout=75)
+        return r.get("ready") is True and r.get("handle")==settings.handle and r.get("creditor_tax")==settings.tax and r.get("marker")==marker
+    except IntegrationError:
+        return False
+
+def locked_balance(conn, installment):
+    i=conn.execute("SELECT id FROM installments WHERE id=%s FOR UPDATE",(installment,)).fetchone()
+    return conn.execute(BALANCE_SQL,(installment,installment)).fetchone() if i else None
+
+def payload_for_charge(charge, settings, loan, number):
+    # Public Checkout always leaves credit_card enabled. The text is a clear
+    # instruction, NOT a technical prohibition; we never disguise a loan.
+    return {"handle":settings.handle,"order_nsu":charge["order_nsu"],
+        "items":[{"quantity":1,"price":charge["amount_cents"],
+            "description":f"PARCELA {number} DO CONTRATO {loan} - PAGAMENTO EXCLUSIVAMENTE VIA PIX"}],
+        "webhook_url":settings.webhook_url,
+        "options":{"single_payment":True,"valid_until":charge["expires_at"].isoformat(),
+            "require_delivery_address":False,"payment_methods_enabled":["credit_card","pix"]}}
+
+def create_charge(db, settings, installment, expected_cents):
+    if not settings.can_issue:
+        raise IntegrationError("EMISSÃO DESATIVADA OU CONFIGURAÇÃO INCOMPLETA.")
+    if not verify_receiver(db,settings):
+        raise IntegrationError("RECEPTOR WEBHOOK NÃO ESTÁ PRONTO. CONFIRA O RENDER E OS SECRETS.")
+    with db() as conn:
+        r=locked_balance(conn,installment)
+        if not r or r["blocked"] or digits(r["creditor_tax"])!=settings.tax:
+            raise IntegrationError("PARCELA INDISPONÍVEL OU CREDOR NÃO AUTORIZADO PARA ESTA CONTA.")
+        value=cents(r["balance"])
+        if value<100 or value!=expected_cents:
+            raise IntegrationError("SALDO ALTERADO OU ABAIXO DE R$ 1,00. ATUALIZE A CONSULTA.")
+        existing=conn.execute("SELECT order_nsu FROM ontera_ip_charges WHERE installment=%s AND state<>'ENCERRADA'",(installment,)).fetchone()
+        if existing:
+            raise IntegrationError("JÁ EXISTE UMA COBRANÇA. CONSULTE O HISTÓRICO E O PAINEL ANTES DE REEMITIR.")
+        order="ONTERA-"+secrets.token_hex(16)
+        charge=conn.execute("""INSERT INTO ontera_ip_charges(order_nsu,installment,creditor_tax,handle,amount_cents,state,expires_at)
+          VALUES(%s,%s,%s,%s,%s,'EMISSAO',%s) RETURNING *""",
+          (order,installment,settings.tax,settings.handle,value,now()+timedelta(hours=24))).fetchone()
+    try:
+        out=http_json(API+"/links",payload=payload_for_charge(charge,settings,r["loan"],r["number"]),headers={"X-Api-Key":settings.key})
+        url=out.get("url")
+        if not isinstance(url,str) or not checkout_url(url):
+            raise IntegrationError("LINK NÃO CONFIRMADO PELA INFINITEPAY.")
+    except IntegrationError:
+        with db() as conn:
+            conn.execute("""UPDATE ontera_ip_charges SET state='REVISAR',message='EMISSÃO INCERTA. CONFERIR NO PAINEL; NÃO REEMITIR.',updated_at=now()
+              WHERE order_nsu=%s AND state='EMISSAO'""",(order,))
+        raise IntegrationError("EMISSÃO NÃO CONFIRMADA. A RESERVA FOI MANTIDA PARA EVITAR DUPLICIDADE.") from None
+    with db() as conn:
+        conn.execute("""UPDATE ontera_ip_charges SET url=%s,state=CASE WHEN state='EMISSAO' THEN 'ABERTA' ELSE state END,
+           updated_at=now() WHERE order_nsu=%s""",(url,order))
+    return order
+
+def parse_event(body):
+    if not isinstance(body,dict):
+        raise IntegrationError("AVISO INVÁLIDO.")
+    order=body.get("order_nsu")
+    tx=body.get("transaction_nsu")
+    slug=body.get("invoice_slug") or body.get("slug")
+    if not isinstance(order,str) or not re.fullmatch(r'ONTERA-[a-f0-9]{32}',order):
+        raise IntegrationError("REFERÊNCIA INVÁLIDA.")
+    if not all(isinstance(x,str) and re.fullmatch(r'[A-Za-z0-9_.:-]{1,180}',x) for x in (tx,slug)):
+        raise IntegrationError("IDENTIFICADORES INVÁLIDOS.")
+    return order,tx,slug
+
+def enqueue_event(db, body, *, retry=False):
+    order,tx,slug=parse_event(body)
+    with db() as conn:
+        # Serialize with closure and payment application; unknown orders get no row.
+        r=conn.execute("SELECT order_nsu FROM ontera_ip_charges WHERE order_nsu=%s FOR UPDATE",(order,)).fetchone()
+        if not r:
+            return False
+        conn.execute("""INSERT INTO ontera_ip_events(order_nsu,transaction_nsu,slug)
+            VALUES(%s,%s,%s) ON CONFLICT DO NOTHING""",(order,tx,slug))
+        if retry:
+            conn.execute("""UPDATE ontera_ip_events SET state='PENDENTE',next_attempt=now(),attempts=0
+                WHERE order_nsu=%s AND transaction_nsu=%s AND slug=%s AND state<>'APLICADO'""",(order,tx,slug))
+    return True
+
+def verified_result(response, expected):
+    """Independently confirmed by /payment_check; do not trust event fields."""
+    if response.get("success") is not True or response.get("paid") is not True:
+        return "AGUARDAR","PAGAMENTO AINDA NÃO CONFIRMADO PELA API."
+    if response.get("capture_method")!="pix":
+        return "REVISAR","PAGAMENTO NÃO PIX. NÃO HOUVE BAIXA AUTOMÁTICA. CONFIRA A INFINITEPAY."
+    if type(response.get("amount")) is not int or type(response.get("paid_amount")) is not int or response["amount"]!=expected or response["paid_amount"]!=expected:
+        return "REVISAR","VALORES DIVERGENTES. NÃO HOUVE BAIXA AUTOMÁTICA."
+    return "APLICAR","PIX CONFIRMADO PELA API."
+
+def process_one(db, settings):
+    # Durable queue. Claim and commit prior to network I/O. Crashed workers
+    # become eligible again after 2 minutes; final row locks prevent duplicates.
+    if not settings.ready:
+        return False
+    with db() as conn:
+        event=conn.execute("""SELECT e.*,c.handle,c.creditor_tax,c.amount_cents,c.installment
+            FROM ontera_ip_events e JOIN ontera_ip_charges c USING(order_nsu)
+            WHERE e.state='PENDENTE' AND e.next_attempt<=now()
+            ORDER BY e.next_attempt,e.received_at LIMIT 1 FOR UPDATE OF e SKIP LOCKED""").fetchone()
+        if not event:
+            return False
+        ids=(event["order_nsu"],event["transaction_nsu"],event["slug"])
+        conn.execute("""UPDATE ontera_ip_events SET attempts=attempts+1,next_attempt=now()+interval '2 minutes'
+           WHERE order_nsu=%s AND transaction_nsu=%s AND slug=%s""",ids)
+    bank={}
+    if event["handle"]!=settings.handle or event["creditor_tax"]!=settings.tax:
+        decision,message="REVISAR","CONTA CONFIGURADA NÃO CORRESPONDE À COBRANÇA."
+    else:
+        try:
+            bank=http_json(API+"/payment_check",payload={"handle":event["handle"],"order_nsu":ids[0],"transaction_nsu":ids[1],"slug":ids[2]},headers={"X-Api-Key":settings.key})
+            decision,message=verified_result(bank,event["amount_cents"])
+        except IntegrationError:
+            decision,message="AGUARDAR","FALHA TEMPORÁRIA DE CONSULTA À API."
+    with db() as conn:
+        # Match old ONTERA lock ordering: installment first, then charge, event.
+        r=locked_balance(conn,event["installment"])
+        charge=conn.execute("SELECT * FROM ontera_ip_charges WHERE order_nsu=%s FOR UPDATE",(ids[0],)).fetchone()
+        e=conn.execute("SELECT * FROM ontera_ip_events WHERE order_nsu=%s AND transaction_nsu=%s AND slug=%s FOR UPDATE",ids).fetchone()
+        if not charge or not e or e["state"]!="PENDENTE":
+            return True
+        if decision=="AGUARDAR" and e["attempts"]<12:
+            conn.execute("""UPDATE ontera_ip_events SET checked_at=now(),message=%s,next_attempt=now()+interval '5 minutes'
+               WHERE order_nsu=%s AND transaction_nsu=%s AND slug=%s""",(message,*ids))
+            return True
+        if decision=="AGUARDAR":
+            decision="REVISAR"; message="PAGAMENTO NÃO CONFIRMADO APÓS TENTATIVAS. CONFIRA O PAINEL."
+        if decision=="APLICAR":
+            if charge["payment_id"] and charge["transaction_nsu"]==ids[1]:
+                # Duplicate notification, even after a manual reversal. Never recreate.
+                decision="JA_APLICADO"; message="PAGAMENTO JÁ REGISTRADO."
+            elif charge["payment_id"] or charge["state"] not in ("ABERTA","EMISSAO"):
+                decision="REVISAR"; message="COBRANÇA ENCERRADA, INCERTA OU JÁ UTILIZADA. CONFERÊNCIA MANUAL."
+            elif not r or r["blocked"] or digits(r["creditor_tax"])!=charge["creditor_tax"] or cents(r["balance"])!=charge["amount_cents"]:
+                decision="REVISAR"; message="SALDO, CREDOR OU RENEGOCIAÇÃO ALTERADOS. NÃO HOUVE BAIXA."
+            elif conn.execute("SELECT order_nsu FROM ontera_ip_charges WHERE transaction_nsu=%s",(ids[1],)).fetchone():
+                decision="REVISAR"; message="TRANSAÇÃO JÁ VINCULADA A OUTRA COBRANÇA."
+            else:
+                # Lock transaction ID even across different installments. Unique
+                # constraint is the final guarantee and rolls back the payment.
+                conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 7370))",(ids[1],))
+                if conn.execute("SELECT order_nsu FROM ontera_ip_charges WHERE transaction_nsu=%s",(ids[1],)).fetchone():
+                    decision="REVISAR"; message="TRANSAÇÃO JÁ VINCULADA A OUTRA COBRANÇA."
+                else:
+                    payment=conn.execute("""INSERT INTO payments(installment,paid,amount,charges,discount,memo)
+                        VALUES(%s,%s,%s,0,0,%s) RETURNING id""",
+                        (r["id"],today_br(),Decimal(charge["amount_cents"])/100,"PIX INFINITEPAY | "+ids[0]+" | "+ids[1])).fetchone()
+                    conn.execute("""UPDATE ontera_ip_charges SET state='PAGA',payment_id=%s,transaction_nsu=%s,
+                        message='PIX CONFIRMADO E BAIXADO',updated_at=now() WHERE order_nsu=%s""",(payment["id"],ids[1],ids[0]))
+        if decision=="REVISAR":
+            conn.execute("""UPDATE ontera_ip_charges SET state=CASE WHEN payment_id IS NULL AND state<>'ENCERRADA' THEN 'REVISAR' ELSE state END,
+              message=%s,updated_at=now() WHERE order_nsu=%s""",(message,ids[0]))
+        method=bank.get("capture_method")
+        method=method[:40] if isinstance(method,str) else None
+        amt=bank.get("paid_amount")
+        amt=amt if type(amt) is int and 0<=amt<10**18 else None
+        conn.execute("""UPDATE ontera_ip_events SET state=%s,message=%s,checked_at=now(),capture_method=%s,bank_amount=%s
+           WHERE order_nsu=%s AND transaction_nsu=%s AND slug=%s""",
+           ("APLICADO" if decision in ("APLICAR","JA_APLICADO") else "REVISAR",message,method,amt,*ids))
+    return True
+
+def close_unpaid_charge(db, order):
+    # No remote cancellation endpoint. Require expiry plus operator confirmation
+    # outside this function. Preserve all history and disallow late auto-posting.
+    with db() as conn:
+        row=conn.execute("SELECT * FROM ontera_ip_charges WHERE order_nsu=%s FOR UPDATE",(order,)).fetchone()
+        if not row or row["payment_id"] or row["state"]=="ENCERRADA" or row["expires_at"]>now():
+            raise IntegrationError("SÓ COBRANÇAS EXPIRADAS E SEM BAIXA PODEM SER ENCERRADAS.")
+        if conn.execute("SELECT 1 FROM ontera_ip_events WHERE order_nsu=%s LIMIT 1",(order,)).fetchone():
+            raise IntegrationError("HÁ AVISO DE PAGAMENTO. CONFERIR MANUALMENTE; ENCERRAMENTO BLOQUEADO.")
+        conn.execute("""UPDATE ontera_ip_charges SET state='ENCERRADA',message='OPERADOR CONFIRMOU NO PAINEL QUE NÃO HOUVE PAGAMENTO',
+           updated_at=now() WHERE order_nsu=%s""",(order,))
