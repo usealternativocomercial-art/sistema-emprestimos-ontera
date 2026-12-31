@@ -1373,6 +1373,9 @@ def renegotiations_page():
     if not eligible: st.info('NENHUM CONTRATO COM SALDO DISPONÍVEL PARA NOVA RENEGOCIAÇÃO.'); return
     source=st.selectbox('CONTRATO ORIGINAL',eligible,index=None,format_func=lambda lid:f"{lid} — {next(x['cliente'] for x in debts if x['loan']==lid)} — R$ {money(sum(x['saldo'] for x in debts if x['loan']==lid))}",key='reneg_source')
     if source is None: return
+    if query("SELECT to_regclass('ontera_inter_charges') IS NOT NULL AS ready")[0]['ready'] and query("SELECT 1 FROM ontera_inter_charges WHERE loan=%s AND state NOT IN ('RECEBIDO','CANCELADO','EXPIRADO','FALHA_EMISSAO') LIMIT 1",(source,)):
+        st.warning('EXISTE BOLEPIX EM ABERTO NESTE CONTRATO. CANCELE A COBRANÇA E AGUARDE A CONFIRMAÇÃO ANTES DE RENEGOCIAR.')
+        return
     origin=[x for x in debts if x['loan']==source]
     snapshot=agreement_snapshot(origin)
     saldo=sum(x['saldo'] for x in origin)
@@ -2201,10 +2204,11 @@ def consultas_credito_page(ready, embedded=False):
 
 
 scpc_ready=preparar_scpc()
-st.sidebar.title('Sistema • V3.7.6 WEB')
+from ontera_inter_ui import PAGE as INTER_PAGE, render as inter_page
+st.sidebar.title('Sistema • V3.8.0 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
-pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas','Renegociações',SCPC_PAGE]
-icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎','↔','⌕']
+pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas','Renegociações',SCPC_PAGE,INTER_PAGE]
+icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎','↔','⌕','＄']
 if st.session_state.get('nav_page') not in pages: st.session_state.nav_page=pages[0]
 for label,icon in zip(pages,icons):
     if st.sidebar.button(icon+'  '+label.upper(),key='nav_'+label,type='primary' if st.session_state.nav_page==label else 'secondary',use_container_width=True):
@@ -2546,6 +2550,9 @@ elif page=='Consultar contratos':
                 st.caption('CONTRATOS VINCULADOS A RENEGOCIAÇÃO NÃO PODEM SER EXCLUÍDOS. CONSULTE O HISTÓRICO NO MÓDULO RENEGOCIAÇÕES.')
                 continue
             st.warning('A EXCLUSÃO REMOVE DEFINITIVAMENTE OS REGISTROS LOCAIS DO CONTRATO, INCLUSIVE PAGAMENTOS, ESTORNOS E ASSINATURAS. NÃO CANCELA DOCUMENTOS NO AUTENTIQUE. PRESERVE OS REGISTROS DE GUARDA OBRIGATÓRIA.')
+            if query("SELECT to_regclass('ontera_inter_charges') IS NOT NULL AS ready")[0]['ready'] and query("SELECT 1 FROM ontera_inter_charges WHERE loan=%s LIMIT 1",(selected,)):
+                st.info('CONTRATO COM HISTÓRICO BOLEPIX. EXCLUSÃO BLOQUEADA PARA PRESERVAR A CONCILIAÇÃO BANCÁRIA.')
+                continue
             import ontera_infinitepay as ip
             with db() as conn:
                 has_ip=ip.has_contract_charges(conn,selected)
@@ -2566,6 +2573,8 @@ elif page=='Consultar contratos':
                     st.session_state['deleted_contract_notice']=True
                     st.rerun()
     if not ls: st.info('NENHUM CONTRATO ENCONTRADO PARA ESTE CLIENTE.')
+elif page==INTER_PAGE:
+    inter_page(db,query,config,select_debtor,VIEW)
 elif page=='Renegociações':
     renegotiations_page()
 elif page=='Assinaturas':
@@ -2580,13 +2589,19 @@ elif page=='Financeiro':
         if query("SELECT 1 FROM ontera_ip_charges ch JOIN installments i ON i.id=ch.installment JOIN loans l ON l.id=i.loan WHERE l.client=%s AND ch.state IN ('EMISSAO','ABERTA','REVISAR') LIMIT 1",(debtor['id'],)):
             st.warning('HÁ COBRANÇAS ANTERIORES EM ABERTO OU SEM CONCILIAÇÃO. CONFIRA SE HOUVE RECEBIMENTO ANTES DE EFETUAR UMA BAIXA MANUAL OU RENEGOCIAR.')
     data=query(VIEW+" WHERE l.client=%s ORDER BY i.due,i.id",(debtor['id'],))
+    inter_ready=query("SELECT to_regclass('ontera_inter_charges') IS NOT NULL AS ready")[0]['ready']
+    locked_inter=set()
+    if inter_ready:
+        locked_inter={x['installment'] for x in query("SELECT ch.installment FROM ontera_inter_charges ch JOIN installments i ON i.id=ch.installment JOIN loans l ON l.id=i.loan WHERE l.client=%s AND ch.state NOT IN ('RECEBIDO','CANCELADO','EXPIRADO','FALHA_EMISSAO')",(debtor['id'],))}
+        if locked_inter: st.warning('PARCELAS COM BOLEPIX EM ABERTO: CANCELE E AGUARDE CONFIRMAÇÃO BANCÁRIA ANTES DE BAIXAR MANUALMENTE.')
     pending=[x for x in data if x['saldo']>0]
     st.metric('SALDO EM ABERTO','R$ '+money(sum(x['saldo'] for x in pending)))
     if pending: st.dataframe(pd.DataFrame([{'CONTRATO':x['loan'],'CLIENTE':x['cliente'].upper(),'PARCELA':x['number'],'VENCIMENTO':x['due'].strftime('%d/%m/%Y'),'SALDO':'R$ '+money(x['saldo']),'SITUAÇÃO':status(x).upper()} for x in pending]),hide_index=True)
     else: st.info('NENHUM DÉBITO EM ABERTO PARA ESTE CLIENTE.')
     if st.session_state.pop('payment_saved',False): st.success('BAIXA REGISTRADA COM SUCESSO.')
-    if pending:
-        r=st.selectbox('Parcela',pending,format_func=lambda x:f"{x['loan']} / {x['number']} - {x['cliente']} - R$ {money(x['saldo'])}")
+    manual_pending=[x for x in pending if x['id'] not in locked_inter]
+    if manual_pending:
+        r=st.selectbox('Parcela',manual_pending,format_func=lambda x:f"{x['loan']} / {x['number']} - {x['cliente']} - R$ {money(x['saldo'])}")
         key=f"pay_{r['id']}_{st.session_state.get('pay_revision',0)}"
         with st.container(border=True):
             dt=st.date_input('Data do pagamento',format='DD/MM/YYYY',key=key+'_date')
@@ -2614,19 +2629,25 @@ elif page=='Financeiro':
                     conn.execute('SELECT id FROM installments WHERE id=%s FOR UPDATE',(r['id'],)); current=conn.execute(VIEW+' WHERE i.id=%s',(r['id'],)).fetchone()
                     if current is None or current['saldo']!=r['saldo'] or current['saldo']<=0 or a+d<=0 or a+d>current['saldo']+b or dt>today_br() or ((b or d) and not memo.strip()): st.error('SALDO ALTERADO OU DADOS INVÁLIDOS. ATUALIZE A CONSULTA.')
                     else:
-                        conn.execute('INSERT INTO payments(installment,paid,amount,charges,discount,memo) VALUES (%s,%s,%s,%s,%s,%s)',(r['id'],dt,a,b,d,memo.upper())); saved=True
+                        try:
+                            conn.execute('INSERT INTO payments(installment,paid,amount,charges,discount,memo) VALUES (%s,%s,%s,%s,%s,%s)',(r['id'],dt,a,b,d,memo.upper())); saved=True
+                        except psycopg.Error:
+                            conn.rollback()
+                            st.error('BAIXA NÃO CONFIRMADA. CONFIRA COBRANÇAS INTER E RENEGOCIAÇÕES.')
                 if saved:
                     st.session_state['payment_saved']=True
                     st.session_state['pay_revision']=st.session_state.get('pay_revision',0)+1
                     st.rerun()
     payments=query("SELECT pay.*,i.loan, EXISTS(SELECT 1 FROM renegotiations rr WHERE rr.source_loan=i.loan AND rr.state='ATIVADA') AS locked_by_agreement FROM payments pay JOIN installments i ON i.id=pay.installment JOIN loans l ON l.id=i.loan JOIN people p ON p.id=l.client WHERE l.client=%s ORDER BY pay.id DESC",(debtor['id'],)); st.subheader('Histórico'); st.dataframe(upper_frame(pd.DataFrame([{'PAGAMENTO':x['id'],'DATA':x['paid'],'VALOR':x['amount'],'ENCARGOS':x['charges'],'DESCONTO':x['discount'],'OBSERVAÇÃO':x['memo'],'ESTORNADO':'SIM' if x['reversed'] else 'NÃO'} for x in payments])),hide_index=True)
-    active=[x for x in payments if not x['reversed'] and not x.get('locked_by_agreement')]
+    inter_payments={x['payment_id'] for x in query('SELECT payment_id FROM ontera_inter_charges WHERE payment_id IS NOT NULL')} if inter_ready else set()
+    active=[x for x in payments if not x['reversed'] and not x.get('locked_by_agreement') and x['id'] not in inter_payments and x['installment'] not in locked_inter]
+    if any(x['id'] in inter_payments for x in payments): st.caption('RECEBIMENTOS CONFIRMADOS NO INTER NÃO PODEM SER ESTORNADOS LOCALMENTE; CONSULTE O BANCO.')
     if any(x.get('locked_by_agreement') for x in payments): st.caption('PAGAMENTOS DE CONTRATOS JÁ RENEGOCIADOS PERMANECEM NO HISTÓRICO E ESTÃO BLOQUEADOS PARA ESTORNO.')
     if active:
         x=st.selectbox('Pagamento para estornar',active,format_func=lambda x:f"#{x['id']} - R$ {money(x['amount'])}")
         if st.checkbox('Confirmo o estorno') and st.button('Estornar'):
                 try: query('UPDATE payments SET reversed=true WHERE id=%s',(x['id'],))
-                except psycopg.Error: st.error('ESTORNO NÃO CONFIRMADO. CONSULTE A RENEGOCIAÇÃO E ATUALIZE OS DADOS.')
+                except psycopg.Error: st.error('ESTORNO NÃO CONFIRMADO. CONSULTE A RENEGOCIAÇÃO E AS COBRANÇAS INTER E ATUALIZE OS DADOS.')
                 else: st.rerun()
 
 elif page=='Controle de caixa':

@@ -1,0 +1,231 @@
+"""Tela de cobrança: não expõe credenciais nem solicita pagamentos sem confirmação."""
+import json
+import re
+from decimal import Decimal
+import streamlit as st
+from streamlit.components.v1 import html
+import ontera_inter as inter
+
+PAGE='Cobranças — Banco Inter'
+LABELS={'RESERVADA':'EMISSÃO A CONFIRMAR','EM_PROCESSAMENTO':'EM PROCESSAMENTO',
+        'A_RECEBER':'A RECEBER','ATRASADO':'VENCIDA','CANCELAMENTO':'CANCELAMENTO SOLICITADO',
+        'REVISAR':'CONFERÊNCIA NECESSÁRIA','PROTESTO':'PROTESTO','RECEBIDO':'PAGA',
+        'CANCELADO':'CANCELADA','EXPIRADO':'EXPIRADA','FALHA_EMISSAO':'FALHA NA EMISSÃO'}
+
+def formatted(value):
+    return 'R$ '+f'{value:,.2f}'.replace(',','X').replace('.',',').replace('X','.')
+
+def copy_pix(code):
+    # Pass JSON text to JS safely, preserving the code exactly as returned.
+    literal=json.dumps(code,ensure_ascii=True).replace('<','\\u003c').replace('>','\\u003e').replace('&','\\u0026')
+    html("""<style>body{margin:0;font-family:Arial,sans-serif}button{background:#174b78;color:white;border:0;
+    border-radius:8px;font-weight:600;padding:12px 15px;cursor:pointer;width:100%;font-size:14px}
+    button:hover{background:#23649b}#status{font-size:12px;color:#174b78;margin-top:4px}textarea{width:98%;box-sizing:border-box}</style>
+    <button id="copy" type="button">COPIAR PIX COPIA E COLA</button><div id="status" role="status"></div>
+    <textarea id="manual" hidden readonly aria-label="Código Pix"></textarea>
+    <script>const code="""+literal+""";
+    const manual=document.getElementById('manual'),status=document.getElementById('status');
+    document.getElementById('copy').addEventListener('click',async()=>{
+      let copied=false;
+      try{await navigator.clipboard.writeText(code);copied=true;}catch(e){
+        manual.hidden=false;manual.value=code;manual.focus();manual.select();
+        try{copied=document.execCommand('copy');}catch(e){}
+      }
+      if(copied){manual.hidden=true;status.textContent='PIX COPIADO!';}
+      else{manual.hidden=false;manual.value=code;manual.focus();manual.select();
+        status.textContent='PRESSIONE CTRL+C OU COPIE O CAMPO.';}
+    });</script>""",height=118,scrolling=False)
+
+
+@st.fragment(run_every=180)
+def page_auto_sync(db,config):
+    if not inter.enabled(config('INTER_PAGE_AUTO_SYNC')):
+        return
+    s=inter.Settings(config)
+    try: s.validate()
+    except inter.InterError: return
+    now=inter.time.monotonic()
+    if now-st.session_state.get('_inter_auto_last',float('-inf'))<180: return
+    st.session_state['_inter_auto_last']=now
+    try:
+        with inter.API(s) as api: n,p,e=inter.sync_batch(db,api,limit=10)
+        if n:
+            st.session_state['inter_message']=f'ATUALIZAÇÃO AUTOMÁTICA: {n} CONSULTADAS • {p} BAIXAS • {e} PENDÊNCIAS DE CONSULTA.'
+            st.rerun()
+    except Exception:
+        st.caption('ATUALIZAÇÃO AUTOMÁTICA INDISPONÍVEL. USE ATUALIZAR COBRANÇAS.')
+
+def render(db,query,config,select_debtor,view):
+    st.title('COBRANÇAS — BANCO INTER')
+    st.caption('BOLETO E PIX NA MESMA COBRANÇA • UMA COBRANÇA POR PARCELA • BAIXA SOMENTE APÓS CONFIRMAÇÃO DO BANCO')
+    try:
+        if not st.session_state.get('_inter_schema_ready'):
+            inter.initialize(db)
+            st.session_state['_inter_schema_ready']=True
+    except Exception:
+        st.error('NÃO FOI POSSÍVEL PREPARAR AS TABELAS INTER. CONFIRA AS PERMISSÕES DO BANCO.')
+        return
+    s=inter.Settings(config)
+    configured=True
+    try: s.validate()
+    except inter.InterError as e:
+        configured=False
+        st.info(str(e))
+    if not s.enabled: st.warning('EMISSÃO DESATIVADA. ATIVE INTER_ENABLED SOMENTE APÓS VALIDAR A CONTA E AS TARIFAS.')
+    if configured:
+        if st.button('TESTAR CONEXÃO (SEM EMITIR)',key='inter_test'):
+            try:
+                with inter.API(s,write=s.enabled) as api:
+                    api.auth()
+                    # Read-only account test; no payer information is printed or stored.
+                    api.object(api.call('GET','',params={'dataInicial':str(inter.today()),'dataFinal':str(inter.today()),
+                               'paginacao.itensPorPagina':1}))
+                st.success('AUTENTICAÇÃO E CONSULTA INTER CONFIRMADAS. TESTE NÃO EMITIU NENHUMA COBRANÇA.')
+            except inter.InterError as e: st.error(str(e))
+        if st.button('ATUALIZAR COBRANÇAS / CONCILIAR',key='inter_scan'):
+            with st.spinner('CONSULTANDO O BANCO INTER...'):
+                try:
+                    with inter.API(s) as api: n,p,e=inter.sync_batch(db,api)
+                    st.session_state['inter_message']=f'{n} CONSULTADAS • {p} BAIXAS • {e} PENDÊNCIAS DE CONSULTA.'
+                    st.rerun()
+                except inter.InterError as e: st.error(str(e))
+                except Exception: st.error('CONCILIAÇÃO INTERROMPIDA. CONFIRA O HISTÓRICO E TENTE NOVAMENTE.')
+    page_auto_sync(db,config)
+    if st.session_state.get('inter_message'):
+        st.info(st.session_state.pop('inter_message'))
+    st.caption('A ROTINA AGENDADA (INTER_SYNC.PY) PRECISA ESTAR ATIVA PARA CONCILIAR MESMO COM O SISTEMA FECHADO.')
+    debtor=select_debtor('inter')
+    if debtor is None:
+        # Operational review does not expose names/documents before a search.
+        rows=query("""SELECT state,count(*) AS n FROM ontera_inter_charges GROUP BY state ORDER BY state""")
+        if rows:
+            st.subheader('RESUMO DE COBRANÇAS')
+            st.dataframe([{'SITUAÇÃO':LABELS.get(x['state'],x['state']),'QUANTIDADE':x['n']} for x in rows],hide_index=True)
+        return
+    loans=query("""SELECT l.id,c.name AS creditor_name,c.tax AS creditor_tax FROM loans l
+      JOIN people c ON c.id=l.creditor WHERE l.client=%s ORDER BY l.id DESC""",(debtor['id'],))
+    if not loans: st.info('NENHUM CONTRATO DESTE CLIENTE.'); return
+    loan=st.selectbox('CONTRATO',loans,index=None,format_func=lambda l:f"{l['id']} — {l['creditor_name']}",key=f'inter_loan_{debtor["id"]}')
+    if loan is None: return
+    lid=loan['id']
+    rows=query(view+' WHERE i.loan=%s ORDER BY i.number',(lid,))
+    charges=query('SELECT ref,installment,number,loan,creditor_tax,account,amount,due,state,remote_id,pix_code,payment_id,paid_date,paid_method,message,checked_at,created_at,pdf IS NOT NULL AS has_pdf FROM ontera_inter_charges WHERE loan=%s ORDER BY number,created_at DESC',(lid,))
+    latest={}
+    for ch in charges: latest.setdefault(ch['installment'],ch)
+    valid=[]
+    st.subheader('PARCELAS DO CONTRATO')
+    can_issue=configured and s.enabled and inter.digits(loan['creditor_tax'])==s.tax
+    if configured and inter.digits(loan['creditor_tax'])!=s.tax:
+        st.warning('O CREDOR DESTE CONTRATO NÃO CORRESPONDE AO TITULAR DA CONTA INTER. EMISSÃO BLOQUEADA.')
+    for r in rows:
+        ch=latest.get(r['id'])
+        with st.container(border=True):
+            a,b,c=st.columns([2,2,2])
+            a.write(f"**PARCELA {r['number']} • {r['due'].strftime('%d/%m/%Y')}**")
+            b.write('**SALDO: '+formatted(r['saldo'])+'**')
+            c.write(LABELS[ch['state']] if ch else 'SEM BOLEPIX')
+            if ch and ch['state'] not in ('CANCELADO','EXPIRADO','FALHA_EMISSAO'):
+                show_charge(db,config,s,configured,ch)
+            elif r['saldo']>=Decimal('2.50') and r['due']>=inter.today() and not r.get('renegotiated'):
+                valid.append(r)
+            elif r['saldo']>0 and r['due']<inter.today():
+                st.caption('VENCIMENTO ORIGINAL JÁ PASSOU. NÃO É EMITIDA NOVA COBRANÇA COM DATA ALTERADA.')
+    if valid and can_issue:
+        st.subheader('GERAR BOLEPIX')
+        st.caption('CONFIRA OS DADOS DO PAGADOR. EMISSÃO PELO SALDO ATUAL, SEM NOVOS JUROS OU MULTAS. O VENCIMENTO ORIGINAL É PRESERVADO.')
+        person=query('SELECT * FROM people WHERE id=%s',(debtor['id'],))[0]
+        address=person.get('address') or ''
+        city=person.get('city') or ''
+        cep=re.search(r'\bCEP\s*(\d{5})-?(\d{3})',address,re.I)
+        cityparts=city.rsplit('/',1)
+        base_address=re.split(r'\s+-\s+CEP',address,flags=re.I)[0]
+        parts=[x.strip() for x in base_address.split(',') if x.strip()]
+        # The previous version saved a combined address; only exact fields are
+        # prefilled conservatively. Confirm number and district manually.
+        with st.form('inter_issue_'+str(lid)):
+            st.write(f"**PAGADOR:** {person['name']} — {person['tax']}")
+            selection=st.multiselect('PARCELAS A EMITIR',valid,format_func=lambda r:f"{r['number']} — {r['due'].strftime('%d/%m/%Y')} — {formatted(r['saldo'])}")
+            all_installments=st.checkbox('SELECIONAR TODAS AS PARCELAS ELEGÍVEIS (ATÉ 10)')
+            a,b=st.columns([3,1])
+            street=a.text_input('LOGRADOURO',value=parts[0] if parts else '')
+            number=b.text_input('NÚMERO',value=parts[1] if len(parts)>1 and re.fullmatch(r'\d+[A-Za-z]?',parts[1]) else '')
+            a,b,c,d=st.columns([2,2,1,1])
+            district=a.text_input('BAIRRO')
+            town=b.text_input('CIDADE',value=cityparts[0])
+            uf=c.text_input('UF',value=cityparts[1] if len(cityparts)==2 else '',max_chars=2)
+            postal=d.text_input('CEP',value=''.join(cep.groups()) if cep else '',max_chars=9)
+            days=st.number_input('DIAS PARA RECEBIMENTO APÓS O VENCIMENTO',min_value=0,max_value=60,value=30,step=1)
+            confirm=st.checkbox('CONFIRMO O PAGADOR, O CREDOR, OS VALORES E A EMISSÃO DE COBRANÇAS REAIS NO INTER.')
+            submitted=st.form_submit_button('GERAR BOLEPIX SELECIONADOS',type='primary')
+        if submitted:
+            if all_installments: selection=valid
+            if not confirm or not selection: st.warning('SELECIONE AS PARCELAS E CONFIRME A EMISSÃO.')
+            elif len(selection)>10: st.warning('EMITA EM LOTES DE ATÉ 10 PARCELAS PARA RESPEITAR OS LIMITES DA API.')
+            else:
+                msg=[]
+                try:
+                    payer=inter.payer_data(person,{'endereco':street,'numero':number,'bairro':district,'cidade':town,'uf':uf,'cep':postal})
+                    with st.spinner('SOLICITANDO EMISSÃO AO INTER...'):
+                        with inter.API(s,write=True) as api:
+                            for r in selection:
+                                try:
+                                    ref=inter.issue(db,api,r['id'],r['saldo'],payer,int(days))
+                                    msg.append(f"PARCELA {r['number']}: EMISSÃO SOLICITADA.")
+                                    try: inter.sync_one(db,api,ref)
+                                    except inter.InterError: pass
+                                except inter.InterError as e:
+                                    msg.append(f"PARCELA {r['number']}: {e}")
+                                    # No further charges after ambiguous emission.
+                                    break
+                                inter.time.sleep(0.65)
+                    st.session_state['inter_message']=' | '.join(msg)
+                    st.rerun()
+                except inter.InterError as e: st.error(str(e))
+                except Exception: st.error('EMISSÃO INTERROMPIDA. CONSULTE O HISTÓRICO ANTES DE REPETIR.')
+    if charges:
+        st.subheader('HISTÓRICO DE COBRANÇAS')
+        st.dataframe([{'PARCELA':ch['number'],'REFERÊNCIA':ch['ref'],'VALOR':formatted(ch['amount']),
+                       'VENCIMENTO':ch['due'].strftime('%d/%m/%Y'),'SITUAÇÃO':LABELS[ch['state']],
+                       'RECEBIMENTO':ch['paid_date'],'MEIO':ch['paid_method'],'OBSERVAÇÃO':ch['message']} for ch in charges],hide_index=True)
+
+def show_charge(db,config,s,configured,ch):
+    ref=ch['ref']
+    same_account=configured and ch['account']==s.account and ch['creditor_tax']==s.tax
+    st.caption('REFERÊNCIA '+ref)
+    if ch['message']: st.warning(ch['message'])
+    if ch['state']=='RECEBIDO':
+        st.success('BAIXA CONFIRMADA: '+str(ch['paid_date'])+' • '+str(ch['paid_method'])+' • '+formatted(ch['amount']))
+        return
+    if ch['state'] in ('A_RECEBER','ATRASADO') and same_account:
+        a,b=st.columns(2)
+        if ch['has_pdf']:
+            # Fetch only for the chosen contract and a real payable bank charge.
+            data=inter.read_charge(db,ref)
+            if data and data['state'] in ('A_RECEBER','ATRASADO') and data['pdf']:
+                a.download_button('BAIXAR BOLETO PDF',bytes(data['pdf']),f"boleto_{ch['loan']}_{ch['number']}.pdf",mime='application/pdf',key='inter_pdf_'+ref)
+        else:
+            a.info('PDF AINDA NÃO DISPONÍVEL.')
+        with b:
+            if ch['pix_code']: copy_pix(ch['pix_code'])
+            else: st.info('PIX AINDA NÃO DISPONÍVEL. CONFIRA A CHAVE PIX DA CONTA.')
+    if same_account and ch['state'] not in inter.FINAL:
+        if st.button('ATUALIZAR SITUAÇÃO',key='inter_sync_'+ref):
+            try:
+                with inter.API(s) as api: inter.sync_one(db,api,ref)
+                st.rerun()
+            except inter.InterError as e: st.warning(str(e))
+            except Exception: st.error('ATUALIZAÇÃO NÃO CONFIRMADA.')
+        if s.enabled and ch['state'] in ('A_RECEBER','ATRASADO','EM_PROCESSAMENTO','PROTESTO','CANCELAMENTO'):
+            with st.expander('CANCELAR COBRANÇA'):
+                with st.form('inter_cancel_form_'+ref):
+                    reason=st.text_input('MOTIVO',max_chars=50)
+                    ack=st.checkbox('CONFIRMO O CANCELAMENTO NO BANCO (NÃO É ESTORNO).')
+                    submit=st.form_submit_button('SOLICITAR CANCELAMENTO')
+                if submit:
+                    if not ack: st.warning('CONFIRME A SOLICITAÇÃO.')
+                    else:
+                        try:
+                            with inter.API(s,write=True) as api: inter.cancel_charge(db,api,ref,reason)
+                            st.rerun()
+                        except inter.InterError as e: st.warning(str(e)+' ATUALIZE A SITUAÇÃO ANTES DE NOVA TENTATIVA.')
+                        except Exception: st.error('CANCELAMENTO NÃO CONFIRMADO.')
