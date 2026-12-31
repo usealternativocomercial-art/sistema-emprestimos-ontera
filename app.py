@@ -587,15 +587,15 @@ def preparar_edicao_endereco(original,values):
 def exibir_endereco_cliente(person):
     fields,uncertain=client_address_fields(person)
     st.markdown('**ENDEREÇO**')
-    st.write('**Logradouro:**',fields['logradouro'] or 'Não informado')
+    st.markdown(f"**Logradouro:** {fields['logradouro'] or 'Não informado'}")
     a,b,c=st.columns([1,1,2])
-    a.write('**CEP:**',fields['cep'] or 'Não informado')
-    b.write('**Número:**',fields['numero'] or 'Não informado')
-    c.write('**Complemento:**',fields['complemento'] or 'Não informado')
+    a.markdown(f"**CEP:** {fields['cep'] or 'Não informado'}")
+    b.markdown(f"**Número:** {fields['numero'] or 'Não informado'}")
+    c.markdown(f"**Complemento:** {fields['complemento'] or 'Não informado'}")
     a,b,c=st.columns([2,2,1])
-    a.write('**Bairro:**',fields['bairro'] or 'Não informado')
-    b.write('**Cidade:**',fields['cidade'] or 'Não informado')
-    c.write('**UF:**',fields['uf'] or 'Não informado')
+    a.markdown(f"**Bairro:** {fields['bairro'] or 'Não informado'}")
+    b.markdown(f"**Cidade:** {fields['cidade'] or 'Não informado'}")
+    c.markdown(f"**UF:** {fields['uf'] or 'Não informado'}")
     if uncertain:
         st.caption('ENDEREÇO ANTIGO ORGANIZADO A PARTIR DO TEXTO SALVO. CONFIRA OS CAMPOS AO EDITAR.')
 
@@ -2327,7 +2327,7 @@ def consultas_credito_page(ready, embedded=False):
 
 scpc_ready=preparar_scpc()
 from ontera_inter_ui import PAGE as INTER_PAGE, render as inter_page
-st.sidebar.title('Sistema • V3.8.3 WEB')
+st.sidebar.title('Sistema • V3.8.4 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas','Renegociações',SCPC_PAGE,INTER_PAGE]
 icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎','↔','⌕','＄']
