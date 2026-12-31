@@ -2050,7 +2050,7 @@ def consultas_credito_page(ready, embedded=False):
 
 
 scpc_ready=preparar_scpc()
-st.sidebar.title('Sistema • V3.7.4 WEB')
+st.sidebar.title('Sistema • V3.7.5 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas','Renegociações',SCPC_PAGE]
 icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎','↔','⌕']
@@ -2178,7 +2178,7 @@ elif page in ['Clientes','Credores']:
         st.subheader('Cadastros existentes')
     if kind=='cliente':
         client_filters=client_search_fields()
-        if section!='consult' and not any(str(v or '').strip() for v in client_filters):
+        if not any(str(v or '').strip() for v in client_filters):
             st.info('INFORME O NOME COMPLETO OU PARCIAL, CPF/CNPJ OU CÓDIGO DO CLIENTE.')
             st.session_state.pop('client_edit',None)
             st.stop()
