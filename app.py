@@ -2327,7 +2327,7 @@ def consultas_credito_page(ready, embedded=False):
 
 scpc_ready=preparar_scpc()
 from ontera_inter_ui import PAGE as INTER_PAGE, render as inter_page
-st.sidebar.title('Sistema • V3.8.4 WEB')
+st.sidebar.title('Sistema • V3.8.5 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas','Renegociações',SCPC_PAGE,INTER_PAGE]
 icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎','↔','⌕','＄']
@@ -2703,7 +2703,7 @@ elif page=='Consultar contratos':
                     st.rerun()
     if not ls: st.info('NENHUM CONTRATO ENCONTRADO PARA ESTE CLIENTE.')
 elif page==INTER_PAGE:
-    inter_page(db,query,config,select_debtor,VIEW)
+    inter_page(db,query,config,select_debtor,VIEW,client_address_fields)
 elif page=='Renegociações':
     renegotiations_page()
 elif page=='Assinaturas':

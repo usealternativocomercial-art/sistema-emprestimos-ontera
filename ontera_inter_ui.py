@@ -55,7 +55,19 @@ def page_auto_sync(db,config):
     except Exception:
         st.caption('ATUALIZAÇÃO AUTOMÁTICA INDISPONÍVEL. USE ATUALIZAR COBRANÇAS.')
 
-def render(db,query,config,select_debtor,view):
+def open_installments_by_loan(query,view,debtor_id):
+    # Reuse the same balance calculation as Financeiro, including partial
+    # payments, reversals and effective renegotiations.
+    sql=("SELECT * FROM ("+view+" WHERE l.client=%s) AS balances "
+         "WHERE balances.saldo>0 AND NOT balances.renegotiated "
+         "ORDER BY balances.loan,balances.number")
+    grouped={}
+    for row in query(sql,(debtor_id,)):
+        if row['saldo']>0 and not row.get('renegotiated'):
+            grouped.setdefault(row['loan'],[]).append(row)
+    return grouped
+
+def render(db,query,config,select_debtor,view,read_client_address):
     st.title('COBRANÇAS — BANCO INTER')
     st.caption('BOLETO E PIX NA MESMA COBRANÇA • UMA COBRANÇA POR PARCELA • BAIXA SOMENTE APÓS CONFIRMAÇÃO DO BANCO')
     try:
@@ -119,18 +131,24 @@ def render(db,query,config,select_debtor,view):
                     'A RECEBER / VENCIDO':formatted(x['open_amount']),
                     'EM CONFERÊNCIA':x['review']} for x in by_creditor],hide_index=True)
         return
+    open_by_loan=open_installments_by_loan(query,view,debtor['id'])
+    if not open_by_loan:
+        st.info('NENHUM CONTRATO COM PARCELAS EM ABERTO PARA ESTE CLIENTE.')
+        return
     loans=query("""SELECT l.id,c.id AS creditor_id,c.name AS creditor_name,c.tax AS creditor_tax,c.city AS creditor_city,c.address AS creditor_address FROM loans l
-      JOIN people c ON c.id=l.creditor WHERE l.client=%s ORDER BY l.id DESC""",(debtor['id'],))
-    if not loans: st.info('NENHUM CONTRATO DESTE CLIENTE.'); return
+      JOIN people c ON c.id=l.creditor WHERE l.client=%s AND l.id=ANY(%s) ORDER BY l.id DESC""",(debtor['id'],list(open_by_loan)))
+    if not loans: st.info('NENHUM CONTRATO COM PARCELAS EM ABERTO PARA ESTE CLIENTE.'); return
     loan=st.selectbox('CONTRATO',loans,index=None,format_func=lambda l:f"{l['id']} — {l['creditor_name']}",key=f'inter_loan_{debtor["id"]}')
-    if loan is None: return
+    if loan is None or loan['id'] not in open_by_loan: return
     lid=loan['id']
-    rows=query(view+' WHERE i.loan=%s ORDER BY i.number',(lid,))
-    charges=query('SELECT ref,installment,number,loan,creditor_tax,creditor_id,creditor_name,receiver_tax,account,amount,due,state,remote_id,pix_code,payment_id,paid_date,paid_method,message,checked_at,created_at,pdf IS NOT NULL AS has_pdf FROM ontera_inter_charges WHERE loan=%s ORDER BY number,created_at DESC',(lid,))
+    rows=open_by_loan[lid]
+    # Keep bank history in the database, but never include settled
+    # installments in the operational issuance list/history below.
+    charges=query('SELECT ref,installment,number,loan,creditor_tax,creditor_id,creditor_name,receiver_tax,account,amount,due,state,remote_id,pix_code,payment_id,paid_date,paid_method,message,checked_at,created_at,pdf IS NOT NULL AS has_pdf FROM ontera_inter_charges WHERE loan=%s AND installment=ANY(%s) ORDER BY number,created_at DESC',(lid,[r['id'] for r in rows]))
     latest={}
     for ch in charges: latest.setdefault(ch['installment'],ch)
     valid=[]
-    st.subheader('PARCELAS DO CONTRATO')
+    st.subheader('PARCELAS EM ABERTO')
     creditor={'id':loan['creditor_id'],'name':loan['creditor_name'],'tax':loan['creditor_tax']}
     third=inter.digits(creditor['tax'])!=s.tax
     can_issue=configured and s.enabled and (not third or s.centralized)
@@ -157,27 +175,22 @@ def render(db,query,config,select_debtor,view):
         st.subheader('GERAR BOLEPIX')
         st.caption('CONFIRA OS DADOS DO PAGADOR. EMISSÃO PELO SALDO ATUAL, SEM NOVOS JUROS OU MULTAS. O VENCIMENTO ORIGINAL É PRESERVADO.')
         person=query('SELECT * FROM people WHERE id=%s',(debtor['id'],))[0]
-        address=person.get('address') or ''
-        city=person.get('city') or ''
-        cep=re.search(r'\bCEP\s*(\d{5})-?(\d{3})',address,re.I)
-        cityparts=city.rsplit('/',1)
-        base_address=re.split(r'\s+-\s+CEP',address,flags=re.I)[0]
-        parts=[x.strip() for x in base_address.split(',') if x.strip()]
-        # The previous version saved a combined address; only exact fields are
-        # prefilled conservatively. Confirm number and district manually.
+        address_fields,uncertain=read_client_address(person)
+        if uncertain:
+            st.caption('ENDEREÇO ANTIGO RECUPERADO DO CADASTRO. CONFIRA OS CAMPOS ANTES DE EMITIR.')
         beneficiary_fields=None
         with st.form('inter_issue_'+str(lid),enter_to_submit=False):
             st.write(f"**PAGADOR:** {person['name']} — {person['tax']}")
             selection=st.multiselect('PARCELAS A EMITIR',valid,format_func=lambda r:f"{r['number']} — {r['due'].strftime('%d/%m/%Y')} — {formatted(r['saldo'])}")
             all_installments=st.checkbox('SELECIONAR TODAS AS PARCELAS ELEGÍVEIS (ATÉ 10)')
             a,b=st.columns([3,1])
-            street=a.text_input('LOGRADOURO',value=parts[0] if parts else '')
-            number=b.text_input('NÚMERO',value=parts[1] if len(parts)>1 and re.fullmatch(r'\d+[A-Za-z]?',parts[1]) else '')
+            street=a.text_input('LOGRADOURO',value=address_fields['logradouro'])
+            number=b.text_input('NÚMERO',value=address_fields['numero'])
             a,b,c,d=st.columns([2,2,1,1])
-            district=a.text_input('BAIRRO')
-            town=b.text_input('CIDADE',value=cityparts[0])
-            uf=c.text_input('UF',value=cityparts[1] if len(cityparts)==2 else '',max_chars=2)
-            postal=d.text_input('CEP',value=''.join(cep.groups()) if cep else '',max_chars=9)
+            district=a.text_input('BAIRRO',value=address_fields['bairro'])
+            town=b.text_input('CIDADE',value=address_fields['cidade'])
+            uf=c.text_input('UF',value=address_fields['uf'],max_chars=2)
+            postal=d.text_input('CEP',value=address_fields['cep'],max_chars=9)
             if third:
                 st.divider()
                 st.write(f"**BENEFICIÁRIO FINAL (CREDOR DO CONTRATO):** {creditor['name']} — {creditor['tax']}")
@@ -224,7 +237,7 @@ def render(db,query,config,select_debtor,view):
                 except inter.InterError as e: st.error(str(e))
                 except Exception: st.error('EMISSÃO INTERROMPIDA. CONSULTE O HISTÓRICO ANTES DE REPETIR.')
     if charges:
-        st.subheader('HISTÓRICO DE COBRANÇAS')
+        st.subheader('HISTÓRICO DAS PARCELAS EM ABERTO')
         st.dataframe([{'PARCELA':ch['number'],'CREDOR':ch['creditor_name'] or 'CREDOR HISTÓRICO','REFERÊNCIA':ch['ref'],'VALOR':formatted(ch['amount']),
                        'VENCIMENTO':ch['due'].strftime('%d/%m/%Y'),'SITUAÇÃO':LABELS[ch['state']],
                        'RECEBIMENTO':ch['paid_date'],'MEIO':ch['paid_method'],'OBSERVAÇÃO':ch['message']} for ch in charges],hide_index=True)
