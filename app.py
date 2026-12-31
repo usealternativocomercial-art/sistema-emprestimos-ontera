@@ -45,35 +45,166 @@ h1,h2,h3 {color:#142b49;letter-spacing:-.025em;}
 }
 
 
-/* Overlay follows Streamlit's own running-state indicator. */
-@keyframes loading-hourglass {0%,35% {transform:rotate(0deg);} 65%,100% {transform:rotate(180deg);}}
-body:has([data-testid="stStatusWidget"] [data-testid="stStatusWidgetRunningIcon"])::before,
-body:has([data-testid="stAppViewContainer"][data-test-script-state="running"])::before {
- content:"";position:fixed;inset:0;background:rgba(20,43,73,.28);z-index:99990;pointer-events:auto;
-}
-body:has([data-testid="stStatusWidget"] [data-testid="stStatusWidgetRunningIcon"])::after,
-body:has([data-testid="stAppViewContainer"][data-test-script-state="running"])::after {
- content:"CARREGANDO...";position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);z-index:99991;background:white;color:#142b49;border-radius:18px;padding:88px 48px 30px;box-shadow:0 12px 50px #142b4940;font:700 20px sans-serif;pointer-events:none;
-}
-#capptar-loading-hourglass {display:none;}
-body:has([data-testid="stStatusWidget"] [data-testid="stStatusWidgetRunningIcon"]) #capptar-loading-hourglass,
-body:has([data-testid="stAppViewContainer"][data-test-script-state="running"]) #capptar-loading-hourglass {
- display:block;position:fixed;top:calc(50% - 48px);left:calc(50% - 20px);width:40px;height:40px;z-index:99992;color:#347bb0;font-size:32px;line-height:40px;text-align:center;animation:loading-hourglass 1.6s infinite;pointer-events:none;
-}
-</style><div id="capptar-loading-hourglass" aria-hidden="true">⌛</div>""",unsafe_allow_html=True)
+</style>""",unsafe_allow_html=True)
+# Atalho de teclado local: não altera dados nem dispara botões de salvar.
+ONTERA_DRAFT_KEYBOARD = r"""<script>
+(() => {
+  // Constant, local code only. No network, transmission, interception of values,
+  // or automatic submission. Only installed on the two draft screens.
+  try {
+    const w = window.parent, d = w.document, frame = window.frameElement;
+    if (!frame || !d.documentElement.contains(frame)) return;
+    const slot = '__onteraDraftKeyboard376';
+    const old = w[slot];
+    if (old && old.dispose) old.dispose();
+    // Prevent the zero-height helper iframe becoming a keyboard stop.
+    frame.setAttribute('tabindex', '-1');
+    const fieldSelector = [
+      '[data-testid="stTextInput"] input',
+      '[data-testid="stNumberInput"] input',
+      '[data-testid="stDateInput"] input',
+      '[data-testid="stTextArea"] textarea',
+      '[data-testid="stSelectbox"] input',
+      '[data-testid="stSelectbox"] [role="combobox"]'
+    ].join(',');
+    const widgetSelector = '[data-testid="stTextInput"],[data-testid="stNumberInput"],[data-testid="stDateInput"],[data-testid="stTextArea"],[data-testid="stSelectbox"]';
+    let pending = null, timer = null, ended = false;
+    const current = () => !ended && d.documentElement.contains(frame);
+    const scope = () => d.querySelector('[data-testid="stMain"]') || d.querySelector('section.main') || d.querySelector('[data-testid="stAppViewContainer"]');
+    const visible = el => !el.disabled && el.getAttribute('aria-disabled') !== 'true' &&
+      el.type !== 'hidden' && el.type !== 'password' && el.getClientRects().length > 0 &&
+      !el.closest('[aria-hidden="true"],[inert],[data-testid="stSidebar"],[data-testid="stForm"]');
+    function fields() {
+      const root = scope();
+      if (!root) return [];
+      const seen = new Set();
+      return Array.from(root.querySelectorAll(fieldSelector)).filter(el => {
+        const widget = el.closest(widgetSelector);
+        if (!visible(el) || !widget || seen.has(widget) || el.tabIndex < 0) return false;
+        seen.add(widget);
+        return true;
+      });
+    }
+    function cancel() {
+      pending = null;
+      if (timer !== null) { w.clearTimeout(timer); timer = null; }
+    }
+    function advance() {
+      timer = null;
+      if (!current() || !pending || Date.now() > pending.expires) { cancel(); return; }
+      const p = pending;
+      const ordered = fields();
+      const anchor = ordered.includes(p.from) ? p.from : ordered.find(el => p.fromId && el.id === p.fromId);
+      let dest = ordered.includes(p.next) ? p.next : ordered.find(el => p.nextId && el.id === p.nextId);
+      if (!dest && anchor) dest = ordered[ordered.indexOf(anchor) + 1];
+      if (!dest && !anchor && p.index + 1 < ordered.length) dest = ordered[p.index + 1];
+      if (dest === anchor) dest = null;
+      const active = d.activeElement;
+      // Don't steal focus from a click, subsequent keyboard interaction, or dialog.
+      if (active && active !== d.body && active !== d.documentElement && active !== anchor &&
+          active !== p.from && active !== dest && active !== p.next && active.isConnected) {
+        cancel(); return;
+      }
+      if (dest && active !== dest) {
+        try { dest.focus({preventScroll:true}); dest.scrollIntoView({block:'nearest',inline:'nearest'}); }
+        catch (_) { dest.focus(); }
+        p.next = dest; p.nextId = dest.id;
+      } else if (!dest && active === anchor && anchor) {
+        // Last field: confirm by leaving it; never focus or click a submit button.
+        anchor.blur();
+      }
+      // A field may appear/reappear after its predecessor is committed.
+      timer = w.setTimeout(advance, 100);
+    }
+    function keydown(ev) {
+      if (!current()) { dispose(); return; }
+      if (ev.key !== 'Enter' || ev.shiftKey || ev.ctrlKey || ev.altKey || ev.metaKey ||
+          ev.isComposing || ev.keyCode === 229) { cancel(); return; }
+      if (ev.repeat) { if (pending) ev.preventDefault(); return; }
+      const el = ev.target;
+      const ordered = fields(), idx = ordered.indexOf(el);
+      if (idx < 0) { cancel(); return; }
+      const widget = el.closest(widgetSelector);
+      const select = widget && widget.getAttribute('data-testid') === 'stSelectbox';
+      if (select) {
+        // Leave keyboard selection of options to the native combobox.
+        // After an option is chosen, Enter on the closed field advances.
+        const combo = el.closest('[role="combobox"]') || widget.querySelector('[role="combobox"]');
+        if ((combo && combo.getAttribute('aria-expanded') === 'true') ||
+            el.getAttribute('aria-expanded') === 'true') { cancel(); return; }
+        // Empty comboboxes must retain Enter for opening/selecting options.
+        const placeholder = widget.querySelector('[data-testid="stSelectbox"] [data-baseweb="select"] [aria-selected="true"]');
+        const display = widget.querySelector('[data-baseweb="select"]');
+        if (!placeholder && display && /^(?:choose an option|select an option|selecione|escolha)(?:\s|$)/i.test(display.textContent.trim())) {
+          cancel(); return;
+        }
+        ev.preventDefault();
+        ev.stopPropagation();
+      }
+      // Native Enter handlers (date, number, text) commit the widgets normally.
+      // Textarea Enter instead advances; Shift+Enter still makes a new line.
+      if (el.tagName === 'TEXTAREA') ev.preventDefault();
+      cancel();
+      const next = ordered[idx + 1] || null;
+      pending = {from:el,fromId:el.id,index:idx,next,nextId:next && next.id,expires:Date.now()+3500};
+      timer = w.setTimeout(advance, 0);
+    }
+    function dispose() {
+      ended = true;
+      cancel();
+      d.removeEventListener('keydown',keydown,true);
+      d.removeEventListener('pointerdown',cancel,true);
+      if (w[slot] && w[slot].dispose === dispose) delete w[slot];
+    }
+    w[slot] = {dispose};
+    d.addEventListener('keydown',keydown,true);
+    d.addEventListener('pointerdown',cancel,true);
+    // On navigating away, there is no active listener on any other screen.
+    window.addEventListener('pagehide',dispose,{once:true});
+  } catch (_) { /* If a browser blocks the helper, native Tab stays available. */ }
+})();
+</script>"""
+
+def enable_draft_keyboard():
+    try:
+        # Use the supported HTML iframe API with a static, trusted script.
+        from streamlit.components.v1 import html
+        html(ONTERA_DRAFT_KEYBOARD,height=0,scrolling=False)
+    except Exception:
+        # Native Tab navigation remains available in browsers without the helper.
+        pass
+
 def today_br():
     return datetime.now(ZoneInfo('America/Sao_Paulo')).date()
 def config(k):
     if os.environ.get(k): return os.environ[k]
     try: return st.secrets.get(k, '')
     except (FileNotFoundError, KeyError): return ''
+# Reutiliza conexões, não dados de clientes ou saldos.
+# A versão também funciona com as dependências antigas se o pool ainda não estiver instalado.
+try:
+    from psycopg_pool import ConnectionPool
+except ImportError:
+    ConnectionPool=None
+
+@st.cache_resource(show_spinner=False)
+def _connection_pool(dsn):
+    return ConnectionPool(conninfo=dsn,kwargs={
+        'row_factory':dict_row,'sslmode':'require','connect_timeout':15,'prepare_threshold':None,
+    },min_size=0,max_size=4,timeout=20,max_idle=90,max_lifetime=600,
+       check=ConnectionPool.check_connection,open=True)
+
 def db():
-    return psycopg.connect(config('DATABASE_URL'),row_factory=dict_row,sslmode='require',connect_timeout=15,prepare_threshold=None)
+    dsn=config('DATABASE_URL')
+    if ConnectionPool is not None:
+        return _connection_pool(dsn).connection()
+    return psycopg.connect(dsn,row_factory=dict_row,sslmode='require',connect_timeout=15,prepare_threshold=None)
+
 def query(sql,args=()):
-    with st.spinner("⌛ CARREGANDO..."):
-        with db() as c:
-            cur=c.execute(sql,args)
-            return cur.fetchall() if cur.description else []
+    with db() as c:
+        cur=c.execute(sql,args)
+        return cur.fetchall() if cur.description else []
+
 def money(x): return f'{x:,.2f}'.replace(',','X').replace('.',',').replace('X','.')
 def ext(x): return num2words(x,lang='pt_BR',to='currency')
 def dec(x): return Decimal(str(x)).quantize(Decimal('.01'),rounding=ROUND_HALF_UP)
@@ -97,21 +228,33 @@ if not st.session_state.get('auth'):
             if user=='admin' and hmac.compare_digest(password,config('ADMIN_PASSWORD')): st.session_state.auth=True; st.rerun()
             else: st.error('Credenciais inválidas')
     st.stop()
-query('''CREATE TABLE IF NOT EXISTS people(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, kind text NOT NULL, name text NOT NULL, tax text NOT NULL, rg text NOT NULL, address text NOT NULL, phone text, email text, city text NOT NULL, qualification text NOT NULL);
-CREATE TABLE IF NOT EXISTS loans(id integer PRIMARY KEY, client bigint REFERENCES people(id), creditor bigint REFERENCES people(id), principal numeric(18,2), rate numeric, method text, frequency text, issued date, notes text, penalty numeric, mora numeric);
-CREATE TABLE IF NOT EXISTS installments(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, loan integer REFERENCES loans(id), number integer, due date, capital numeric(18,2), interest numeric(18,2), UNIQUE(loan,number));
-CREATE TABLE IF NOT EXISTS payments(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, installment bigint REFERENCES installments(id), paid date, amount numeric(18,2), charges numeric(18,2), discount numeric(18,2), memo text, reversed boolean DEFAULT false);''')
-query('''ALTER TABLE people ADD COLUMN IF NOT EXISTS credit_limit numeric(18,2), ADD COLUMN IF NOT EXISTS income numeric(18,2), ADD COLUMN IF NOT EXISTS workplace text, ADD COLUMN IF NOT EXISTS guarantee text;''')
-query("""CREATE TABLE IF NOT EXISTS client_attachments(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, person bigint NOT NULL REFERENCES people(id), category text NOT NULL, filename text NOT NULL, mime text NOT NULL, content bytea NOT NULL);""")
-# Persistent six-digit codes; migration is transactional and serialized.
-with db() as conn:
-    conn.execute("SELECT pg_advisory_xact_lock(270601)")
-    conn.execute("ALTER TABLE people ADD COLUMN IF NOT EXISTS client_code integer")
-    conn.execute("CREATE SEQUENCE IF NOT EXISTS client_code_seq MINVALUE 100000 MAXVALUE 999999 START 100000 NO CYCLE")
-    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS people_client_code_unique ON people(client_code)")
-    conn.execute("UPDATE people SET client_code=nextval('client_code_seq') WHERE kind='cliente' AND client_code IS NULL")
+def initialize_base_schema():
+    # Once per authenticated session, not per input interaction. Mark success
+    # only after the transaction commits; retries remain possible on failure.
+    if st.session_state.get('_base_schema_ready_376'):
+        return
+    try:
+        with db() as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(270601)")
+            conn.execute('''CREATE TABLE IF NOT EXISTS people(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, kind text NOT NULL, name text NOT NULL, tax text NOT NULL, rg text NOT NULL, address text NOT NULL, phone text, email text, city text NOT NULL, qualification text NOT NULL);
+            CREATE TABLE IF NOT EXISTS loans(id integer PRIMARY KEY, client bigint REFERENCES people(id), creditor bigint REFERENCES people(id), principal numeric(18,2), rate numeric, method text, frequency text, issued date, notes text, penalty numeric, mora numeric);
+            CREATE TABLE IF NOT EXISTS installments(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, loan integer REFERENCES loans(id), number integer, due date, capital numeric(18,2), interest numeric(18,2), UNIQUE(loan,number));
+            CREATE TABLE IF NOT EXISTS payments(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, installment bigint REFERENCES installments(id), paid date, amount numeric(18,2), charges numeric(18,2), discount numeric(18,2), memo text, reversed boolean DEFAULT false);''')
+            conn.execute('''ALTER TABLE people ADD COLUMN IF NOT EXISTS credit_limit numeric(18,2), ADD COLUMN IF NOT EXISTS income numeric(18,2), ADD COLUMN IF NOT EXISTS workplace text, ADD COLUMN IF NOT EXISTS guarantee text;''')
+            conn.execute("""CREATE TABLE IF NOT EXISTS client_attachments(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, person bigint NOT NULL REFERENCES people(id), category text NOT NULL, filename text NOT NULL, mime text NOT NULL, content bytea NOT NULL);""")
+            # Persistent six-digit codes; migration is transactional and serialized.
+            conn.execute("ALTER TABLE people ADD COLUMN IF NOT EXISTS client_code integer")
+            conn.execute("CREATE SEQUENCE IF NOT EXISTS client_code_seq MINVALUE 100000 MAXVALUE 999999 START 100000 NO CYCLE")
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS people_client_code_unique ON people(client_code)")
+            conn.execute("UPDATE people SET client_code=nextval('client_code_seq') WHERE kind='cliente' AND client_code IS NULL")
 
-query("""CREATE TABLE IF NOT EXISTS signature_requests(loan integer PRIMARY KEY REFERENCES loans(id), state text NOT NULL, remote_id text, details jsonb, created_at timestamptz DEFAULT now());""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS signature_requests(loan integer PRIMARY KEY REFERENCES loans(id), state text NOT NULL, remote_id text, details jsonb, created_at timestamptz DEFAULT now());""")
+        st.session_state['_base_schema_ready_376']=True
+    except psycopg.Error:
+        st.error('NÃO FOI POSSÍVEL INICIALIZAR O BANCO. CONFIRA A CONEXÃO E AS PERMISSÕES E TENTE NOVAMENTE.')
+        st.stop()
+
+initialize_base_schema()
 
 # Additive schema shared by WEB and CLASSIC. Existing rows are unchanged.
 RENEG_SCHEMA = """
@@ -1156,15 +1299,18 @@ def cancel_draft_agreement(lid):
             raise ValueError('ACORDO JÁ ENVIADO OU COM ENVIO RESERVADO. CONFIRA O AUTENTIQUE ANTES DE QUALQUER CANCELAMENTO.')
         conn.execute("UPDATE renegotiations SET state='CANCELADA' WHERE new_loan=%s",(lid,))
 
-def refresh_pending_agreements():
+def refresh_pending_agreements(min_interval=0):
     import time
     if not config('AUTENTIQUE_API_TOKEN'): return
+    if min_interval and time.monotonic()-st.session_state.get('_pending_agreements_scan',float('-inf'))<min_interval:
+        return
     # Check only agreements not yet activated. No mutation or resend to Autentique.
     entries=query("""SELECT sr.*,p.name AS debtor_name,p.email AS debtor_email,p.phone AS debtor_phone,
         c.name AS creditor_name,rn.state AS agreement_state FROM renegotiations rn
         JOIN signature_requests sr ON sr.loan=rn.new_loan JOIN loans l ON l.id=sr.loan
         JOIN people p ON p.id=l.client JOIN people c ON c.id=l.creditor
         WHERE rn.state='PENDENTE' AND sr.remote_id IS NOT NULL ORDER BY sr.created_at""")
+    st.session_state['_pending_agreements_scan']=time.monotonic()
     attempts=st.session_state.setdefault('ontera_signature_attempts',{})
     now=time.time()
     due=[e for e in entries if e.get('agreement_state')=='PENDENTE' and e.get('remote_id') and now-max(signature_last_checked(e),attempts.get(str(e['remote_id']),0))>=SIGNATURE_REFRESH_SECONDS]
@@ -1418,7 +1564,12 @@ def select_debtor(prefix):
     try:
         # Validate the document even when the client table has no records.
         filter_debtor_records([],name,document)
-        people=query("SELECT id,name,tax,client_code FROM people WHERE kind='cliente' ORDER BY name,id")
+        if prefix=='loan':
+            people=query("""SELECT id,name,tax,client_code,credit_limit,
+                COUNT(*) OVER (PARTITION BY regexp_replace(tax, '[^0-9]', '', 'g')) AS document_count
+                FROM people WHERE kind='cliente' ORDER BY name,id""")
+        else:
+            people=query("SELECT id,name,tax,client_code FROM people WHERE kind='cliente' ORDER BY name,id")
         matches=filter_debtor_records(people,name,document)
     except ValueError as exc:
         st.warning(str(exc)); return None
@@ -2050,7 +2201,7 @@ def consultas_credito_page(ready, embedded=False):
 
 
 scpc_ready=preparar_scpc()
-st.sidebar.title('Sistema • V3.7.5 WEB')
+st.sidebar.title('Sistema • V3.7.6 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas','Renegociações',SCPC_PAGE]
 icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎','↔','⌕']
@@ -2060,13 +2211,17 @@ for label,icon in zip(pages,icons):
         
         # Abrir CLIENTES pela barra lateral sempre retorna ao menu inicial.
         set_client_section('menu')
+        # Financial screens get a fresh scan on entry, but ordinary field edits
+        # do not start another Autentique scan immediately.
+        if label in ('Dashboard','Financeiro','Controle de caixa','Consultar contratos','Empréstimos','Relatórios'):
+            st.session_state.pop('_pending_agreements_scan',None)
         if label=='Empréstimos':
             st.session_state['loan_reset_pending']=True
             st.session_state.pop('contract_saved',None)
         st.session_state.nav_page=label; st.rerun()
 page=st.session_state.nav_page
 if st.sidebar.button('Sair'): st.session_state.clear(); st.rerun()
-if page not in ('Assinaturas','Renegociações'): refresh_pending_agreements()
+if page not in ('Assinaturas','Renegociações'): refresh_pending_agreements(min_interval=30)
 if page=='Dashboard':
     st.title('Dashboard financeiro'); data=rows(); cols=st.columns(4)
     for col,label,val in zip(cols,['Capital emprestado','Recebido','Saldo a receber','Vencido'],[sum(x['capital'] for x in data if not x.get('is_agreement')),sum(x['pago'] for x in data),sum(x['saldo'] for x in data),sum(x['saldo'] for x in data if x['due']<today_br())]): col.metric(label,'R$ '+money(val))
@@ -2092,6 +2247,9 @@ elif page in ['Clientes','Credores']:
         if section!='register':
             st.subheader(dict(CLIENT_SECTIONS)[section])
     if kind!='cliente' or section=='register':
+        if kind=='cliente':
+            enable_draft_keyboard()
+            st.caption('ENTER: PRÓXIMO CAMPO • TAB TAMBÉM FUNCIONA • SHIFT + ENTER: NOVA LINHA EM OBSERVAÇÕES.')
         revision=str(st.session_state.get('person_revision',0))
         prefix='new_client_'+revision
         # O cadastro de clientes usa widgets fora de st.form para permitir
@@ -2265,6 +2423,8 @@ elif page==SCPC_PAGE:
     consultas_credito_page(scpc_ready)
 elif page=='Empréstimos':
     st.title(page)
+    enable_draft_keyboard()
+    st.caption('ENTER: PRÓXIMO CAMPO • SETAS E ENTER: SELECIONAR OPÇÕES • TAB TAMBÉM FUNCIONA.')
     if st.session_state.pop('loan_reset_pending',False):
         clear_loan_form(include_search=True)
     saved=st.session_state.pop('contract_saved',None)
@@ -2280,13 +2440,12 @@ elif page=='Empréstimos':
         filter_debtor_records([],document=document)
     except ValueError:
         st.warning('CPF/CNPJ DO CLIENTE INVÁLIDO. CORRIJA O CADASTRO ANTES DE EMITIR O EMPRÉSTIMO.'); st.stop()
-    document_matches=query("SELECT id,credit_limit FROM people WHERE kind='cliente' AND regexp_replace(tax, '[^0-9]', '', 'g')=regexp_replace(%s, '[^0-9]', '', 'g')",(document,))
-    if len(document_matches)!=1 or document_matches[0]['id']!=p['id']:
+    if p.get('document_count')!=1:
         st.warning('CLIENTE NÃO LOCALIZADO OU CPF/CNPJ DUPLICADO. CONFIRA O CADASTRO.'); st.stop()
-    creditors=query("SELECT * FROM people WHERE kind='credor'")
+    creditors=query("SELECT id,name FROM people WHERE kind='credor' ORDER BY name,id")
     if not creditors: st.warning('CADASTRE UM CREDOR PRIMEIRO.'); st.stop()
     c=st.selectbox('CREDOR',creditors,format_func=lambda x:x['name'].upper(),index=None,key='loan_form_creditor')
-    credit_limit=document_matches[0].get('credit_limit')
+    credit_limit=p.get('credit_limit')
     principal=st.number_input('CAPITAL EMPRESTADO (R$)',min_value=0.01,value=None,step=0.01,format='%.2f',key='loan_form_principal',on_change=reset_loan_limit_ack)
     limit_confirmed=mostrar_aviso_limite(p['id'],principal,credit_limit)
     financed=st.number_input('TOTAL FINANCIADO (R$)',min_value=0.01,value=None,step=0.01,format='%.2f',key='loan_form_financed')
@@ -2344,6 +2503,9 @@ elif page=='Empréstimos':
                 import re
                 if not latest or re.sub(r'[^0-9]','',str(latest['tax'] or ''))!=re.sub(r'[^0-9]','',p['tax']):
                     st.error('CADASTRO ALTERADO OU NÃO LOCALIZADO. PESQUISE O CLIENTE NOVAMENTE.'); st.stop()
+                duplicate=conn.execute("SELECT id FROM people WHERE kind='cliente' AND id<>%s AND regexp_replace(tax, '[^0-9]', '', 'g')=regexp_replace(%s, '[^0-9]', '', 'g') LIMIT 1",(p['id'],p['tax'])).fetchone()
+                if duplicate:
+                    st.error('CPF/CNPJ DUPLICADO. CONFIRA O CADASTRO.'); st.stop()
                 # Revalidar o limite real na transação: alterações em outro acesso não são ignoradas.
                 if not loan_limit_acknowledged(p['id'],principal,latest['credit_limit']):
                     reset_loan_limit_ack()
