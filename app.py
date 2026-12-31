@@ -2327,7 +2327,7 @@ def consultas_credito_page(ready, embedded=False):
 
 scpc_ready=preparar_scpc()
 from ontera_inter_ui import PAGE as INTER_PAGE, render as inter_page
-st.sidebar.title('Sistema • V3.8.10 WEB')
+st.sidebar.title('Sistema • V3.8.12 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas','Renegociações',SCPC_PAGE,INTER_PAGE]
 icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎','↔','⌕','＄']
@@ -2656,7 +2656,7 @@ elif page=='Empréstimos':
             st.rerun()
 elif page=='Consultar contratos':
     st.title('Consultar contratos')
-    if st.session_state.pop('deleted_contract_notice',False): st.success('CONTRATO EXCLUÍDO DEFINITIVAMENTE DO ONTERA.')
+    if st.session_state.pop('deleted_contract_notice',False): st.success('CONTRATO CANCELADO E EXCLUÍDO DO ONTERA. BOLEPIX ENCERRADOS, QUANDO EXISTENTES.')
     st.caption('Localize contratos cadastrados e consulte parcelas e documentos.')
     debtor=select_debtor('consult')
     if debtor is None: st.stop()
@@ -2678,27 +2678,40 @@ elif page=='Consultar contratos':
             if l.get('agreement_state') or l.get('replacement_id'):
                 st.caption('CONTRATOS VINCULADOS A RENEGOCIAÇÃO NÃO PODEM SER EXCLUÍDOS. CONSULTE O HISTÓRICO NO MÓDULO RENEGOCIAÇÕES.')
                 continue
-            st.warning('A EXCLUSÃO REMOVE DEFINITIVAMENTE OS REGISTROS LOCAIS DO CONTRATO, INCLUSIVE PAGAMENTOS, ESTORNOS E ASSINATURAS. NÃO CANCELA DOCUMENTOS NO AUTENTIQUE. PRESERVE OS REGISTROS DE GUARDA OBRIGATÓRIA.')
-            if query("SELECT to_regclass('ontera_inter_charges') IS NOT NULL AS ready")[0]['ready'] and query("SELECT 1 FROM ontera_inter_charges WHERE loan=%s LIMIT 1",(selected,)):
-                st.info('CONTRATO COM HISTÓRICO BOLEPIX. EXCLUSÃO BLOQUEADA PARA PRESERVAR A CONCILIAÇÃO BANCÁRIA.')
+            if query('''SELECT 1 FROM payments p JOIN installments i ON i.id=p.installment
+                        WHERE i.loan=%s AND NOT COALESCE(p.reversed,false) LIMIT 1''',(selected,)):
+                st.warning('CONTRATO COM PAGAMENTO REGISTRADO (PARCIAL OU INTEGRAL). CANCELAMENTO BLOQUEADO.')
                 continue
+            st.warning('O CANCELAMENTO EXCLUI DEFINITIVAMENTE O CONTRATO E OS REGISTROS LOCAIS. NÃO CANCELA DOCUMENTOS NO AUTENTIQUE. PRESERVE OS REGISTROS DE GUARDA OBRIGATÓRIA.')
+            inter_exists=query("SELECT to_regclass('ontera_inter_charges') IS NOT NULL AS ready")[0]['ready']
+            inter_charges=query('SELECT state, payment_id, paid_amount, paid_date, paid_method FROM ontera_inter_charges WHERE loan=%s',(selected,)) if inter_exists else []
+            if any(ch['state']=='RECEBIDO' or any(ch[k] is not None for k in ('payment_id','paid_amount','paid_date','paid_method')) for ch in inter_charges):
+                st.warning('RECEBIMENTO BANCÁRIO REGISTRADO. CANCELAMENTO BLOQUEADO.')
+                continue
+            if inter_charges:
+                st.info('OS BOLEPIX DESTE CONTRATO SERÃO CANCELADOS NO INTER ANTES DA EXCLUSÃO. SE O BANCO AINDA ESTIVER PROCESSANDO, AGUARDE E REPITA O BOTÃO. O HISTÓRICO BANCÁRIO SERÁ PRESERVADO.')
             import ontera_infinitepay as ip
+            import ontera_inter as inter
+            import ontera_contract_cancel as contract_cancel
             with db() as conn:
                 has_ip=ip.has_contract_charges(conn,selected)
             confirmed_ip=False
             if has_ip:
-                st.warning('EXISTEM COBRANÇAS ANTERIORES VINCULADAS. O CONTRATO E AS BAIXAS LOCAIS SERÃO EXCLUÍDOS; AS REFERÊNCIAS BANCÁRIAS FICARÃO PRESERVADAS NO HISTÓRICO TÉCNICO. A EXCLUSÃO NÃO CANCELA LINKS NEM DEVOLVE VALORES. CONFIRA COBRANÇAS E PAGAMENTOS ANTES DE EXCLUIR.')
-                confirmed_ip=st.checkbox('ESTOU CIENTE — EXCLUIR MESMO COM COBRANÇAS ANTERIORES',key=f'confirm_loan_ip_{selected}')
-            if st.checkbox('CONFIRMO A EXCLUSÃO DEFINITIVA',key=f'confirm_loan_{selected}'):
-                if st.button('EXCLUIR CONTRATO',key=f'delete_loan_{selected}',disabled=has_ip and not confirmed_ip):
+                st.warning('EXISTEM COBRANÇAS INFINITEPAY ANTERIORES. CONFIRA NO PAINEL SE HOUVE RECEBIMENTO. A EXCLUSÃO NÃO CANCELA LINKS INFINITEPAY NEM DEVOLVE VALORES.')
+                confirmed_ip=st.checkbox('CONFIRMO QUE NÃO HOUVE PAGAMENTO DAS COBRANÇAS ANTERIORES',key=f'confirm_loan_ip_{selected}')
+            if st.checkbox('CONFIRMO O CANCELAMENTO E A EXCLUSÃO DEFINITIVA',key=f'confirm_loan_{selected}'):
+                if st.button('CANCELAR / EXCLUIR CONTRATO',key=f'delete_loan_{selected}',disabled=has_ip and not confirmed_ip):
                     try:
-                        with st.spinner('⌛ EXCLUINDO CONTRATO...'):
-                            ip.delete_contract(db,selected,confirmed_ip=confirmed_ip)
-                    except ip.IntegrationError as exc:
+                        with st.spinner('CONFERINDO PAGAMENTOS E CANCELANDO BOLEPIX...'):
+                            contract_cancel.cancel_contract(db,config,selected,confirmed_ip=confirmed_ip)
+                    except contract_cancel.Pending as exc:
+                        st.warning(str(exc)); st.stop()
+                    except (inter.InterError,ip.IntegrationError) as exc:
                         st.error(str(exc)); st.stop()
                     except Exception:
-                        st.error('NÃO FOI POSSÍVEL EXCLUIR O CONTRATO. A OPERAÇÃO NÃO FOI CONFIRMADA.'); st.stop()
+                        st.error('NÃO FOI POSSÍVEL CONCLUIR O CANCELAMENTO. CONFIRA O INTER E TENTE NOVAMENTE.'); st.stop()
                     if st.session_state.get('contract_saved')==selected: st.session_state.pop('contract_saved',None)
+                    st.session_state.pop('inter_invoice_prepared',None)
                     st.session_state['deleted_contract_notice']=True
                     st.rerun()
     if not ls: st.info('NENHUM CONTRATO ENCONTRADO PARA ESTE CLIENTE.')

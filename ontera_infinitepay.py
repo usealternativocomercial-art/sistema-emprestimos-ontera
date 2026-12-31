@@ -233,7 +233,7 @@ def has_contract_charges(conn, loan):
         FROM ontera_ip_charges ch JOIN installments i ON i.id=ch.installment
         WHERE i.loan=%s LIMIT 1""",(loan,)).fetchone())
 
-def delete_contract(db, loan, *, confirmed_ip=False):
+def delete_contract(db, loan, *, confirmed_ip=False, validate_locked=None):
     # Prepare the migration BEFORE locking any contract, payment or charge.
     # If migration fails, no financial data is deleted.
     with db() as conn:
@@ -250,6 +250,10 @@ def delete_contract(db, loan, *, confirmed_ip=False):
             raise IntegrationError("AGUARDE A CONCLUSÃO DO ENVIO AO AUTENTIQUE ANTES DE EXCLUIR.")
         # Same order as emission and payment worker: installments then charges.
         conn.execute("SELECT id FROM installments WHERE loan=%s ORDER BY id FOR UPDATE",(loan,)).fetchall()
+        # WEB supplies its final no-payment check and Inter archive in this same
+        # transaction; any later failure rolls everything back.
+        if validate_locked is not None:
+            validate_locked(conn)
         archived=0
         if has_contract_charges(conn,loan):
             if not confirmed_ip:

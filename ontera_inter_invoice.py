@@ -53,19 +53,33 @@ def _barcode_digit(code):
     return str(1 if dv in (0,10,11) else dv)
 
 
+def _bank_digits(value,length):
+    if value is None or value=='':
+        return None
+    if not isinstance(value,str) or not re.fullmatch(r'[0-9.\s-]+',value):
+        _bad('CÓDIGO BANCÁRIO EM FORMATO NÃO RECONHECIDO. USE O BOLETO ORIGINAL.')
+    digits=re.sub(r'[.\s-]','',value)
+    if len(digits)!=length:
+        _bad('CÓDIGO BANCÁRIO INCOMPLETO NO INTER. USE O BOLETO ORIGINAL.')
+    return digits
+
+
 def validate_boleto(boleto,nominal):
-    """Verify the bank's 44-digit barcode and 47-digit typed line agree."""
+    """Validate bank-provided representations, recovering only the equivalent
+    representation when a field is absent. Never substitute conflicting codes.
+    """
     if not isinstance(boleto,dict):
         _bad('LINHA DIGITÁVEL AINDA NÃO DISPONÍVEL NO INTER.')
-    bar= boleto.get('codigoBarras')
-    raw= boleto.get('linhaDigitavel')
-    if (not isinstance(bar,str) or not isinstance(raw,str)
-            or not re.fullmatch(r'[0-9]{44}',bar)
-            or not re.fullmatch(r'[0-9. ]+',raw)):
-        _bad('CÓDIGO DE BARRAS OU LINHA DIGITÁVEL INVÁLIDOS NO INTER.')
-    line=raw.replace('.','').replace(' ','')
-    if len(line)!=47:
-        _bad('LINHA DIGITÁVEL INCOMPLETA NO INTER.')
+    bar=_bank_digits(boleto.get('codigoBarras'),44)
+    line=_bank_digits(boleto.get('linhaDigitavel'),47)
+    if not bar and not line:
+        _bad('CÓDIGO DE BARRAS E LINHA DIGITÁVEL NÃO DISPONÍVEIS NO INTER.')
+    if not bar:
+        # Exact inverse of the standard field ordering for a 47-digit line.
+        bar=line[:4]+line[32]+line[33:]+line[4:9]+line[10:20]+line[21:31]
+    if not line:
+        fields=(bar[:4]+bar[19:24],bar[24:34],bar[34:])
+        line=''.join(part+_mod10(part) for part in fields)+bar[4]+bar[5:19]
     if (bar[3]!='9' or line[:9]!=bar[:4]+bar[19:24] or line[10:20]!=bar[24:34]
             or line[21:31]!=bar[34:] or line[32]!=bar[4]
             or line[33:]!=bar[5:19]
@@ -75,9 +89,51 @@ def validate_boleto(boleto,nominal):
     value=Decimal(bar[9:19])/100
     if value and value!=inter.amount(nominal):
         _bad('VALOR DO CÓDIGO DE BARRAS DIVERGENTE. USE O BOLETO ORIGINAL.')
-    # Standard visual formatting only; the 47 bank-provided digits never change.
     formatted=f'{line[:5]}.{line[5:10]} {line[10:15]}.{line[15:21]} {line[21:26]}.{line[26:32]} {line[32]} {line[33:]}'
     return bar,formatted
+
+
+def _line_from_official_pdf(pdf,nominal):
+    """Text-only fallback from the authenticated original PDF of this same
+    charge. Require exactly one distinct, valid, nominal-matching line.
+    No OCR, guesswork, or local cached PDF substitution.
+    """
+    try:
+        from pypdf import PdfReader
+        if not isinstance(pdf,(bytes,bytearray)) or not pdf.startswith(b'%PDF-'):
+            raise ValueError()
+        reader=PdfReader(BytesIO(pdf))
+        if not 1<=len(reader.pages)<=10:
+            raise ValueError()
+        text='\n'.join(page.extract_text() or '' for page in reader.pages)
+    except Exception:
+        _bad('NÃO FOI POSSÍVEL LER A LINHA DIGITÁVEL DO PDF OFICIAL DO INTER.')
+    # Raw or standard formatted 47-digit line, including whitespace/newlines
+    # between the five fields. All check digits are verified below.
+    patterns=(r'(?<![0-9])[0-9]{47}(?![0-9])',
+              r'(?<![0-9])[0-9]{5}[.\s-]?[0-9]{5}\s+[0-9]{5}[.\s-]?[0-9]{6}\s+[0-9]{5}[.\s-]?[0-9]{6}\s+[0-9]\s+[0-9]{14}(?![0-9])')
+    valid=set()
+    for pattern in patterns:
+        for match in re.finditer(pattern,text):
+            try:
+                valid.add(validate_boleto({'linhaDigitavel':match.group()},nominal))
+            except inter.InterError:
+                continue
+    if len(valid)!=1:
+        _bad('LINHA DIGITÁVEL NÃO LOCALIZADA DE FORMA INEQUÍVOCA NO BOLETO OFICIAL. USE O BOLETO ORIGINAL.')
+    return valid.pop()
+
+
+def _verified_boleto(api,ch,data):
+    boleto=data.get('boleto')
+    if boleto is not None and not isinstance(boleto,dict):
+        _bad('DADOS DO BOLETO EM FORMATO NÃO RECONHECIDO NO INTER.')
+    # The bank sometimes has a PDF before both code fields are returned.
+    # Only use the original PDF when neither representation is present.
+    # If API fields conflict or are corrupt, stop rather than silently replace.
+    if not boleto or all(boleto.get(k) in (None,'') for k in ('codigoBarras','linhaDigitavel')):
+        return _line_from_official_pdf(api.pdf(ch['remote_id']),ch['amount'])
+    return validate_boleto(boleto,ch['amount'])
 
 
 def validate_pix(code):
@@ -123,8 +179,8 @@ def fetch_invoice(db,api,ref,debtor,creditor):
     creditor_name=str(ch.get('creditor_name') or creditor.get('name') or '').strip()
     if not payer_name or not creditor_name:
         _bad('DADOS DO PAGADOR OU CREDOR INCOMPLETOS.')
-    bar,line=validate_boleto(data.get('boleto'),ch['amount'])
     pix=validate_pix(pix)
+    bar,line=_verified_boleto(api,ch,data)
     emitted=remote.get('dataEmissao')
     try:
         issued=date.fromisoformat(str(emitted)[:10]) if emitted else None

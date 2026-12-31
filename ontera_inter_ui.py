@@ -1,5 +1,7 @@
 """Tela de cobrança: não expõe credenciais nem solicita pagamentos sem confirmação."""
 import json
+import base64
+import logging
 import re
 from decimal import Decimal
 import streamlit as st
@@ -147,7 +149,7 @@ def render(db,query,config,select_debtor,view,read_client_address):
     rows=open_by_loan[lid]
     # Keep bank history in the database, but never include settled
     # installments in the operational issuance list/history below.
-    charges=query('SELECT ref,installment,number,loan,creditor_tax,creditor_id,creditor_name,receiver_tax,account,amount,due,state,remote_id,pix_code,payment_id,paid_amount,paid_date,paid_method,message,checked_at,created_at,late_penalty_pct,late_mora_pct,late_window_days,pdf IS NOT NULL AS has_pdf FROM ontera_inter_charges WHERE loan=%s AND installment=ANY(%s) ORDER BY number,created_at DESC',(lid,[r['id'] for r in rows]))
+    charges=query('SELECT ref,installment,number,loan,creditor_tax,creditor_id,creditor_name,receiver_tax,account,payer_tax,amount,due,state,remote_id,pix_code,payment_id,paid_amount,paid_date,paid_method,message,checked_at,created_at,late_penalty_pct,late_mora_pct,late_window_days,pdf IS NOT NULL AS has_pdf FROM ontera_inter_charges WHERE loan=%s AND installment=ANY(%s) ORDER BY number,created_at DESC',(lid,[r['id'] for r in rows]))
     latest={}
     for ch in charges: latest.setdefault(ch['installment'],ch)
     valid=[]
@@ -250,34 +252,98 @@ def render(db,query,config,select_debtor,view,read_client_address):
                        'VENCIMENTO':ch['due'].strftime('%d/%m/%Y'),'SITUAÇÃO':LABELS[ch['state']],
                        'RECEBIMENTO':ch['paid_date'],'MEIO':ch['paid_method'],'OBSERVAÇÃO':ch['message']} for ch in charges],hide_index=True)
 
+def _attempt_invoice_download(pdf,filename):
+    """Try a browser download once after an explicit generation click.
+    A native Streamlit download remains available if the browser blocks it.
+    No network request, parent-frame access or persistent browser storage.
+    """
+    content=json.dumps(base64.b64encode(pdf).decode('ascii'))
+    safe_name=json.dumps(filename,ensure_ascii=True).replace('<','\\u003c').replace('>','\\u003e')
+    html("""<body><script>
+    const data=atob("""+content+""");
+    const array=new Uint8Array(data.length);
+    for(let i=0;i<data.length;i++) array[i]=data.charCodeAt(i);
+    const url=URL.createObjectURL(new Blob([array],{type:'application/pdf'}));
+    const a=document.createElement('a');
+    a.href=url;a.download="""+safe_name+""";document.body.appendChild(a);
+    a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);
+    </script></body><!--"""+str(inter.time.monotonic())+"""-->""",height=0,scrolling=False)
+
+
+@st.fragment
 def show_invoice(db,s,ch,debtor,creditor):
-    """Prepare on demand so ordinary page reruns do not call the bank."""
+    """Run the preparation and download in an isolated widget fragment."""
     ref=ch['ref']
     state_key='inter_invoice_prepared'
-    if st.button('GERAR FATURA MINIMALISTA PDF',key='inter_invoice_'+ref,type='primary'):
+    # Bind the session result to the exact charge, creditor, account and debtor.
+    identity=(ref,str(ch['remote_id']),ch['creditor_tax'],inter.digits(debtor.get('tax')),
+              ch['account'],ch['amount'],ch['due'],ch['loan'],ch['number'],
+              creditor.get('id'),inter.digits(creditor.get('tax')),ch.get('receiver_tax'),
+              ch.get('late_penalty_pct'),ch.get('late_mora_pct'),ch.get('late_window_days'))
+    filename=f"fatura_ontera_{ch['loan']}_{ch['number']}.pdf"
+    requested=st.button('GERAR E BAIXAR FATURA MINIMALISTA PDF',key='inter_invoice_'+ref,type='primary')
+    if requested:
         st.session_state.pop(state_key,None)
+        outcome={'identity':identity,'at':inter.time.monotonic(),'ref':ref}
+        stage='CONSULTA AO BANCO'
         try:
-            with st.spinner('CONFERINDO OS CÓDIGOS OFICIAIS NO INTER...'):
+            with st.spinner('CONFERINDO OS CÓDIGOS OFICIAIS E GERANDO A FATURA...'):
                 with inter.API(s) as api:
                     details=invoice.fetch_invoice(db,api,ref,debtor,creditor)
+                stage='GERAÇÃO DO PDF'
                 pdf=invoice.make_invoice(details)
-            st.session_state[state_key]={'ref':ref,'remote':str(ch['remote_id']),
-                'pdf':pdf,'at':inter.time.monotonic(),'creditor':ch['creditor_tax'],
-                'payer':inter.digits(debtor.get('tax'))}
+                if not isinstance(pdf,bytes) or not pdf.startswith(b'%PDF-'):
+                    raise inter.InterError('O PDF PERSONALIZADO NÃO FOI GERADO CORRETAMENTE.')
+            outcome['pdf']=pdf
         except inter.InterError as e:
-            st.warning(str(e))
-        except Exception:
-            st.error('FATURA NÃO GERADA. O BOLETO ORIGINAL CONTINUA DISPONÍVEL.')
+            outcome['warning']='FATURA NÃO GERADA: '+str(e)
+        except Exception as e:
+            # Do not log raw bank responses, credentials or personal data.
+            logging.getLogger(__name__).error('Falha na fatura: etapa=%s classe=%s',stage,type(e).__name__)
+            outcome['error']=f'FATURA NÃO GERADA — ETAPA: {stage} ({type(e).__name__}). ENVIE ESTA MENSAGEM PARA DIAGNÓSTICO.'
+        outcome['at']=inter.time.monotonic()
+        st.session_state[state_key]=outcome
     saved=st.session_state.get(state_key)
-    if (saved and saved.get('ref')==ref and saved.get('remote')==str(ch['remote_id'])
-            and saved.get('creditor')==ch['creditor_tax']
-            and saved.get('payer')==inter.digits(debtor.get('tax'))
+    if not (saved and saved.get('identity')==identity
             and inter.time.monotonic()-saved.get('at',0)<=300):
-        # Session-local only, and shortly expiring. The bank is not queried during download.
-        st.download_button('BAIXAR FATURA PDF',saved['pdf'],
-            f"fatura_ontera_{ch['loan']}_{ch['number']}.pdf",mime='application/pdf',
-            key='inter_invoice_pdf_'+ref,type='primary')
-        st.caption('FATURA COMPLEMENTAR • USE APENAS UM DOS MEIOS DE PAGAMENTO.')
+        return
+    if saved.get('warning'):
+        st.warning(saved['warning'])
+        return
+    if saved.get('error'):
+        st.error(saved['error'])
+        return
+    pdf=saved.get('pdf')
+    if not pdf:
+        return
+    if not requested:
+        try:
+            current=inter.read_charge(db,ref)
+            keys=('remote_id','creditor_tax','receiver_tax','creditor_id','payer_tax','account',
+                  'amount','due','loan','number','late_penalty_pct','late_mora_pct','late_window_days')
+            if (not current or current['state'] not in ('A_RECEBER','ATRASADO')
+                    or not inter.receiver_matches(s,current)
+                    or any(current.get(k)!=ch.get(k) for k in keys)):
+                st.session_state.pop(state_key,None)
+                st.warning('COBRANÇA ALTERADA. ATUALIZE A SITUAÇÃO ANTES DE GERAR A FATURA.')
+                return
+        except Exception:
+            st.session_state.pop(state_key,None)
+            st.warning('NÃO FOI POSSÍVEL RECONFIRMAR A COBRANÇA. GERE A FATURA NOVAMENTE.')
+            return
+    # Always present the native download control; no need to click Generate
+    # again merely because the browser blocks an automatic download.
+    st.success('FATURA PERSONALIZADA GERADA COM SUCESSO.')
+    st.download_button('BAIXAR FATURA PDF',pdf,filename,mime='application/pdf',
+        key='inter_invoice_pdf_'+ref,type='primary')
+    st.caption('SE O DOWNLOAD NÃO INICIAR, CLIQUE EM BAIXAR FATURA PDF. USE APENAS UM DOS MEIOS DE PAGAMENTO.')
+    if requested:
+        try:
+            _attempt_invoice_download(pdf,filename)
+        except Exception:
+            # The native download remains available on unsupported browsers.
+            pass
+
 
 def show_charge(db,config,s,configured,ch,*,debtor,creditor):
     ref=ch['ref']
