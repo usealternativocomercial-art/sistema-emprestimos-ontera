@@ -88,9 +88,23 @@ DROP TRIGGER IF EXISTS ontera_inter_guard_agreement ON renegotiations;
 CREATE TRIGGER ontera_inter_guard_agreement BEFORE INSERT OR UPDATE ON renegotiations
 FOR EACH ROW EXECUTE FUNCTION ontera_inter_guard_agreement();
 """
+MIGRATION_381 = """
+ALTER TABLE ontera_inter_charges ADD COLUMN IF NOT EXISTS receiver_tax text;
+ALTER TABLE ontera_inter_charges ADD COLUMN IF NOT EXISTS creditor_id bigint;
+ALTER TABLE ontera_inter_charges ADD COLUMN IF NOT EXISTS creditor_name text;
+UPDATE ontera_inter_charges SET receiver_tax=creditor_tax WHERE receiver_tax IS NULL;
+UPDATE ontera_inter_charges ch SET creditor_id=l.creditor, creditor_name=p.name
+FROM installments i JOIN loans l ON l.id=i.loan JOIN people p ON p.id=l.creditor
+WHERE ch.installment=i.id AND ch.creditor_id IS NULL
+AND regexp_replace(p.tax,'[^0-9]','','g')=ch.creditor_tax;
+ALTER TABLE ontera_inter_charges ALTER COLUMN receiver_tax SET NOT NULL;
+CREATE INDEX IF NOT EXISTS ontera_inter_receiver_sync
+ON ontera_inter_charges(account,receiver_tax,checked_at,created_at)
+WHERE state NOT IN ('RECEBIDO','CANCELADO','EXPIRADO','FALHA_EMISSAO');
+"""
 BALANCE = """
 SELECT i.id,i.loan,i.number,i.due,p.tax AS payer_tax,p.name AS payer_name,
-       c.tax AS creditor_tax,
+       c.tax AS creditor_tax,c.id AS creditor_id,c.name AS creditor_name,
        i.capital+i.interest-COALESCE(s.paid,0)+COALESCE(s.charges,0)-COALESCE(s.discount,0) AS balance,
        EXISTS(SELECT 1 FROM renegotiations r WHERE
          (r.source_loan=i.loan AND r.state<>'CANCELADA') OR
@@ -152,9 +166,10 @@ class Settings:
         self.account=digits(get('INTER_ACCOUNT')).lstrip('0')
         self.tax=digits(get('INTER_CREDITOR_TAX'))
         self.enabled=enabled(get('INTER_ENABLED'))
+        self.centralized=enabled(get('INTER_CENTRALIZED_RECEIPTS'))
     def validate(self):
         if not (self.id and self.secret and self.account and len(self.tax) in (11,14)):
-            raise InterError('CONFIGURE CLIENT ID, CLIENT SECRET, CONTA E CPF/CNPJ DO CREDOR INTER.')
+            raise InterError('CONFIGURE CLIENT ID, CLIENT SECRET, CONTA E CPF/CNPJ DO TITULAR DA CONTA INTER.')
         if '-----BEGIN CERTIFICATE-----' not in self.cert or not re.search(r'-----BEGIN (?:RSA |EC )?PRIVATE KEY-----',self.key):
             raise InterError('CONFIGURE O CERTIFICADO E A CHAVE PRIVADA PEM DO INTER.')
 
@@ -256,6 +271,11 @@ def initialize(db):
         exists=conn.execute("SELECT to_regclass('ontera_inter_charges') AS tbl").fetchone()['tbl']
         if not exists:
             conn.execute(SCHEMA)
+        migrated=conn.execute("""SELECT EXISTS(SELECT 1 FROM pg_attribute
+            WHERE attrelid=to_regclass('ontera_inter_charges') AND attname='receiver_tax'
+            AND attnotnull AND NOT attisdropped) AS ready""").fetchone()['ready']
+        if not migrated:
+            conn.execute(MIGRATION_381)
 
 def balance(conn,iid):
     if not conn.execute('SELECT id FROM installments WHERE id=%s FOR UPDATE',(iid,)).fetchone():
@@ -283,14 +303,57 @@ def payer_data(person,fields):
         if not d[field]: raise InterError('CONFIRME TODOS OS CAMPOS DO ENDEREÇO DO PAGADOR.')
     return d
 
-def reserve(db,s,iid,expected,payer,days):
+def beneficiary_data(creditor,fields):
+    """Name/document are taken from the original contract, not free text."""
+    tax=digits(creditor['tax'])
+    name=str(creditor['name']).strip()
+    if len(tax) not in (11,14) or len(set(tax))==1 or not name:
+        raise InterError('CPF/CNPJ OU NOME DO CREDOR INVÁLIDO.')
+    cep=digits(fields.get('cep'))
+    uf=str(fields.get('uf','')).strip().upper()
+    if len(cep)!=8 or uf not in 'AC AL AP AM BA CE DF ES GO MA MT MS MG PA PB PR PE PI RJ RN RS RO RR SC SP SE TO'.split():
+        raise InterError('PREENCHA CEP E UF VÁLIDOS DO CREDOR BENEFICIÁRIO.')
+    out={'nome':name,'cpfCnpj':tax,'tipoPessoa':'FISICA' if len(tax)==11 else 'JURIDICA','cep':cep,'uf':uf}
+    for key in ('endereco','bairro','cidade'):
+        out[key]=str(fields.get(key,'')).strip()
+        if not out[key]: raise InterError('CONFIRME OS DADOS DO CREDOR BENEFICIÁRIO.')
+    return out
+
+def receiver_matches(s,ch):
+    return ch['account']==s.account and ch.get('receiver_tax',ch['creditor_tax'])==s.tax
+
+def authorized_beneficiary(s,current,expected_creditor=None,beneficiary=None,authorized=False):
+    """Validate current creditor identity and the bank-approved centralized mode."""
+    tax=digits(current['creditor_tax'])
+    if len(tax) not in (11,14): raise InterError('DOCUMENTO DO CREDOR INVÁLIDO.')
+    if expected_creditor is not None and (current['creditor_id']!=expected_creditor['id']
+          or tax!=digits(expected_creditor['tax'])
+          or current['creditor_name'].strip()!=str(expected_creditor['name']).strip()):
+        raise InterError('CREDOR DO CONTRATO ALTERADO. ATUALIZE A CONSULTA.')
+    if tax==s.tax:
+        if beneficiary is not None:
+            raise InterError('CREDOR PRÓPRIO NÃO DEVE TER BENEFICIÁRIO TERCEIRO.')
+        return None
+    if not s.centralized or authorized is not True or expected_creditor is None:
+        raise InterError('EMISSÃO CENTRALIZADA REQUER AUTORIZAÇÃO DO INTER E CONFIRMAÇÃO DO CREDOR.')
+    if not isinstance(beneficiary,dict):
+        raise InterError('INFORME O BENEFICIÁRIO FINAL.')
+    # Rebuild from the actual, freshly read creditor, never trust a supplied name/tax.
+    actual={'tax':tax,'name':current['creditor_name']}
+    canonical=beneficiary_data(actual,beneficiary)
+    if canonical!=beneficiary:
+        raise InterError('BENEFICIÁRIO FINAL NÃO CORRESPONDE AO CREDOR DO CONTRATO.')
+    return canonical
+
+def reserve(db,s,iid,expected,payer,days,*,expected_creditor=None,beneficiary=None,authorized=False):
     if not s.enabled: raise InterError('EMISSÃO INTER DESATIVADA.')
     s.validate()
     with db() as conn:
         current=balance(conn,iid)
         if current['blocked']: raise InterError('PARCELA VINCULADA A RENEGOCIAÇÃO NÃO ELEGÍVEL.')
-        if digits(current['creditor_tax'])!=s.tax or digits(current['payer_tax'])!=payer['cpfCnpj'] or current['payer_name'].strip()!=payer['nome']:
-            raise InterError('CREDOR OU CLIENTE ALTERADO. CONFIRA O CONTRATO.')
+        if digits(current['payer_tax'])!=payer['cpfCnpj'] or current['payer_name'].strip()!=payer['nome']:
+            raise InterError('CLIENTE ALTERADO. CONFIRA O CONTRATO.')
+        final_beneficiary=authorized_beneficiary(s,current,expected_creditor,beneficiary,authorized)
         if amount(current['balance'])!=amount(expected) or not Decimal('2.50')<=amount(expected)<=Decimal('99999999.99'):
             raise InterError('SALDO ALTERADO OU VALOR FORA DO LIMITE DO INTER (R$ 2,50 A R$ 99.999.999,99).')
         if current['due']<today(): raise InterError('PARCELA VENCIDA: NÃO ALTERAMOS O VENCIMENTO ORIGINAL NEM EMITIMOS NOVA DÍVIDA.')
@@ -301,20 +364,23 @@ def reserve(db,s,iid,expected,payer,days):
           state NOT IN ('CANCELADO','EXPIRADO','FALHA_EMISSAO')""",(iid,)).fetchone():
             raise InterError('JÁ EXISTE UMA COBRANÇA PARA ESTA PARCELA.')
         ref='O'+secrets.token_hex(7).upper()
-        conn.execute("""INSERT INTO ontera_inter_charges(ref,installment,loan,number,creditor_tax,account,payer_tax,amount,due)
-          VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)""",(ref,iid,current['loan'],current['number'],s.tax,s.account,payer['cpfCnpj'],expected,current['due']))
-    return ref,{'seuNumero':ref,'valorNominal':float(expected),'dataVencimento':str(current['due']),
-                'numDiasAgenda':days,'pagador':payer}
+        conn.execute("""INSERT INTO ontera_inter_charges(ref,installment,loan,number,creditor_tax,receiver_tax,creditor_id,creditor_name,account,payer_tax,amount,due)
+          VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",(ref,iid,current['loan'],current['number'],digits(current['creditor_tax']),s.tax,current['creditor_id'],current['creditor_name'],s.account,payer['cpfCnpj'],expected,current['due']))
+    payload={'seuNumero':ref,'valorNominal':float(expected),'dataVencimento':str(current['due']),
+             'numDiasAgenda':days,'pagador':payer}
+    if final_beneficiary is not None:
+        payload['beneficiarioFinal']=final_beneficiary
+    return ref,payload
 
 def mark_error(db,ref,message):
     with db() as conn:
         conn.execute("""UPDATE ontera_inter_charges SET message=%s,checked_at=now()
           WHERE ref=%s AND state NOT IN ('RECEBIDO','CANCELADO','EXPIRADO','FALHA_EMISSAO')""",(message,ref))
 
-def issue(db,api,iid,expected,payer,days):
+def issue(db,api,iid,expected,payer,days,**authorization):
     # Authenticate first: a config failure does not reserve a nonexistent issue.
     api.auth()
-    ref,payload=reserve(db,api.s,iid,expected,payer,days)
+    ref,payload=reserve(db,api.s,iid,expected,payer,days,**authorization)
     try:
         remote=api.issue(payload)
         with db() as c:
@@ -337,6 +403,12 @@ def checked_response(data,ch):
     p=c.get('pagador')
     if isinstance(p,dict) and p.get('cpfCnpj') and digits(p['cpfCnpj'])!=ch['payer_tax']:
         raise InterError('PAGADOR DIVERGENTE NO INTER.')
+    # Some documented GET payloads omit beneficiarioFinal. If supplied, it must
+    # agree with the original creditor. A third-party issuance never omits it in POST.
+    if ch.get('receiver_tax',ch['creditor_tax'])!=ch['creditor_tax']:
+        benefits=[b for b in (c.get('beneficiarioFinal'),data.get('beneficiarioFinal')) if b is not None]
+        if any(not isinstance(b,dict) or digits(b.get('cpfCnpj'))!=ch['creditor_tax'] for b in benefits):
+            raise InterError('BENEFICIÁRIO FINAL DIVERGENTE NO INTER.')
     state=c.get('situacao')
     if state not in ('EM_PROCESSAMENTO','A_RECEBER','ATRASADO','PROTESTO','MARCADO_RECEBIDO')+FINAL:
         raise InterError('SITUAÇÃO BANCÁRIA NÃO RECONHECIDA.')
@@ -360,7 +432,7 @@ def read_charge(db,ref):
 def sync_one(db,api,ref):
     ch=read_charge(db,ref)
     if not ch or ch['state'] in FINAL: return False
-    if ch['account']!=api.s.account or ch['creditor_tax']!=api.s.tax:
+    if not receiver_matches(api.s,ch):
         raise InterError('CONTA DE ORIGEM DA COBRANÇA NÃO CONFERE.')
     if not ch['remote_id']:
         remote=api.find(ch)
@@ -386,7 +458,9 @@ def sync_one(db,api,ref):
         if locked['state'] in FINAL: return False
         if state=='RECEBIDO':
             if (current['blocked'] or current['balance']!=locked['amount'] or digits(current['creditor_tax'])!=locked['creditor_tax']
-                or digits(current['payer_tax'])!=locked['payer_tax']):
+                or digits(current['payer_tax'])!=locked['payer_tax']
+                or (locked.get('creditor_id') is not None and current.get('creditor_id')!=locked['creditor_id'])
+                or not receiver_matches(api.s,locked)):
                 conn.execute("UPDATE ontera_inter_charges SET state='REVISAR', message=%s,paid_amount=%s,paid_date=%s,paid_method=%s,checked_at=now() WHERE ref=%s",
                              ('PAGAMENTO BANCÁRIO CONFIRMADO, MAS SALDO/CREDOR/PAGADOR ALTERADO. NÃO LANÇADO.',locked['amount'],d,method,ref))
                 return False
@@ -405,7 +479,7 @@ def sync_one(db,api,ref):
 
 def sync_batch(db,api,limit=30):
     with db() as conn:
-        refs=conn.execute("""SELECT ref FROM ontera_inter_charges WHERE account=%s AND creditor_tax=%s
+        refs=conn.execute("""SELECT ref FROM ontera_inter_charges WHERE account=%s AND receiver_tax=%s
             AND state NOT IN ('RECEBIDO','CANCELADO','EXPIRADO','FALHA_EMISSAO')
             ORDER BY checked_at NULLS FIRST,created_at LIMIT %s""",(api.s.account,api.s.tax,limit)).fetchall()
     total=errors=0
@@ -421,7 +495,7 @@ def cancel_charge(db,api,ref,reason):
     ch=read_charge(db,ref)
     if not ch or ch['state'] not in ('A_RECEBER','ATRASADO','EM_PROCESSAMENTO','PROTESTO','CANCELAMENTO') or not ch['remote_id']:
         raise InterError('COBRANÇA NÃO DISPONÍVEL PARA CANCELAMENTO.')
-    if ch['account']!=api.s.account or ch['creditor_tax']!=api.s.tax: raise InterError('CONTA INTER NÃO CONFERE.')
+    if not receiver_matches(api.s,ch): raise InterError('CONTA INTER NÃO CONFERE.')
     if not reason.strip() or len(reason)>50: raise InterError('INFORME O MOTIVO (ATÉ 50 CARACTERES).')
     api.auth()
     with db() as conn:

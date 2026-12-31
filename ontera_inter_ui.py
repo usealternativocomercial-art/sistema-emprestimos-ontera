@@ -59,9 +59,9 @@ def render(db,query,config,select_debtor,view):
     st.title('COBRANÇAS — BANCO INTER')
     st.caption('BOLETO E PIX NA MESMA COBRANÇA • UMA COBRANÇA POR PARCELA • BAIXA SOMENTE APÓS CONFIRMAÇÃO DO BANCO')
     try:
-        if not st.session_state.get('_inter_schema_ready'):
+        if not st.session_state.get('_inter_schema_ready_381'):
             inter.initialize(db)
-            st.session_state['_inter_schema_ready']=True
+            st.session_state['_inter_schema_ready_381']=True
     except Exception:
         st.error('NÃO FOI POSSÍVEL PREPARAR AS TABELAS INTER. CONFIRA AS PERMISSÕES DO BANCO.')
         return
@@ -71,6 +71,8 @@ def render(db,query,config,select_debtor,view):
     except inter.InterError as e:
         configured=False
         st.info(str(e))
+    if configured:
+        st.caption(f'CONTA DE RECEBIMENTO INTER: ••••{s.account[-4:]} — '+('RECEBIMENTO CENTRALIZADO ATIVO' if s.centralized else 'SOMENTE CREDOR TITULAR'))
     if not s.enabled: st.warning('EMISSÃO DESATIVADA. ATIVE INTER_ENABLED SOMENTE APÓS VALIDAR A CONTA E AS TARIFAS.')
     if configured:
         if st.button('TESTAR CONEXÃO (SEM EMITIR)',key='inter_test'):
@@ -101,22 +103,43 @@ def render(db,query,config,select_debtor,view):
         if rows:
             st.subheader('RESUMO DE COBRANÇAS')
             st.dataframe([{'SITUAÇÃO':LABELS.get(x['state'],x['state']),'QUANTIDADE':x['n']} for x in rows],hide_index=True)
+        if configured:
+            by_creditor=query("""SELECT creditor_id,creditor_tax,creditor_name,
+                count(*) AS total, count(*) FILTER (WHERE state='RECEBIDO') AS paid,
+                COALESCE(sum(paid_amount) FILTER (WHERE state='RECEBIDO'),0) AS received,
+                COALESCE(sum(amount) FILTER (WHERE state IN ('A_RECEBER','ATRASADO')),0) AS open_amount,
+                count(*) FILTER (WHERE state='REVISAR') AS review
+                FROM ontera_inter_charges WHERE account=%s AND receiver_tax=%s
+                GROUP BY creditor_id,creditor_tax,creditor_name ORDER BY creditor_name,creditor_tax""",(s.account,s.tax))
+            if by_creditor:
+                st.subheader('COBRANÇAS INTER POR CREDOR')
+                st.dataframe([{'CREDOR':x['creditor_name'] or 'CREDOR HISTÓRICO',
+                    'EMISSÕES':x['total'],'BAIXAS':x['paid'],
+                    'RECEBIDO (BRUTO)':formatted(x['received']),
+                    'A RECEBER / VENCIDO':formatted(x['open_amount']),
+                    'EM CONFERÊNCIA':x['review']} for x in by_creditor],hide_index=True)
         return
-    loans=query("""SELECT l.id,c.name AS creditor_name,c.tax AS creditor_tax FROM loans l
+    loans=query("""SELECT l.id,c.id AS creditor_id,c.name AS creditor_name,c.tax AS creditor_tax,c.city AS creditor_city,c.address AS creditor_address FROM loans l
       JOIN people c ON c.id=l.creditor WHERE l.client=%s ORDER BY l.id DESC""",(debtor['id'],))
     if not loans: st.info('NENHUM CONTRATO DESTE CLIENTE.'); return
     loan=st.selectbox('CONTRATO',loans,index=None,format_func=lambda l:f"{l['id']} — {l['creditor_name']}",key=f'inter_loan_{debtor["id"]}')
     if loan is None: return
     lid=loan['id']
     rows=query(view+' WHERE i.loan=%s ORDER BY i.number',(lid,))
-    charges=query('SELECT ref,installment,number,loan,creditor_tax,account,amount,due,state,remote_id,pix_code,payment_id,paid_date,paid_method,message,checked_at,created_at,pdf IS NOT NULL AS has_pdf FROM ontera_inter_charges WHERE loan=%s ORDER BY number,created_at DESC',(lid,))
+    charges=query('SELECT ref,installment,number,loan,creditor_tax,creditor_id,creditor_name,receiver_tax,account,amount,due,state,remote_id,pix_code,payment_id,paid_date,paid_method,message,checked_at,created_at,pdf IS NOT NULL AS has_pdf FROM ontera_inter_charges WHERE loan=%s ORDER BY number,created_at DESC',(lid,))
     latest={}
     for ch in charges: latest.setdefault(ch['installment'],ch)
     valid=[]
     st.subheader('PARCELAS DO CONTRATO')
-    can_issue=configured and s.enabled and inter.digits(loan['creditor_tax'])==s.tax
-    if configured and inter.digits(loan['creditor_tax'])!=s.tax:
-        st.warning('O CREDOR DESTE CONTRATO NÃO CORRESPONDE AO TITULAR DA CONTA INTER. EMISSÃO BLOQUEADA.')
+    creditor={'id':loan['creditor_id'],'name':loan['creditor_name'],'tax':loan['creditor_tax']}
+    third=inter.digits(creditor['tax'])!=s.tax
+    can_issue=configured and s.enabled and (not third or s.centralized)
+    st.write(f"**CREDOR DO CONTRATO:** {creditor['name']}")
+    if configured and third:
+        if s.centralized:
+            st.info('RECEBIMENTO NA CONTA INTER DO GRUPO. O CREDOR DO CONTRATO É IDENTIFICADO COMO BENEFICIÁRIO FINAL. O VÍNCULO FINANCEIRO NÃO MUDA.')
+        else:
+            st.warning('PARA EMITIR PARA OUTRO CREDOR DO GRUPO, ATIVE INTER_CENTRALIZED_RECEIPTS NOS SECRETS APÓS AUTORIZAÇÃO DO INTER.')
     for r in rows:
         ch=latest.get(r['id'])
         with st.container(border=True):
@@ -142,6 +165,8 @@ def render(db,query,config,select_debtor,view):
         parts=[x.strip() for x in base_address.split(',') if x.strip()]
         # The previous version saved a combined address; only exact fields are
         # prefilled conservatively. Confirm number and district manually.
+        authorized=False
+        beneficiary_fields=None
         with st.form('inter_issue_'+str(lid)):
             st.write(f"**PAGADOR:** {person['name']} — {person['tax']}")
             selection=st.multiselect('PARCELAS A EMITIR',valid,format_func=lambda r:f"{r['number']} — {r['due'].strftime('%d/%m/%Y')} — {formatted(r['saldo'])}")
@@ -154,22 +179,39 @@ def render(db,query,config,select_debtor,view):
             town=b.text_input('CIDADE',value=cityparts[0])
             uf=c.text_input('UF',value=cityparts[1] if len(cityparts)==2 else '',max_chars=2)
             postal=d.text_input('CEP',value=''.join(cep.groups()) if cep else '',max_chars=9)
+            if third:
+                st.divider()
+                st.write(f"**BENEFICIÁRIO FINAL (CREDOR DO CONTRATO):** {creditor['name']} — {creditor['tax']}")
+                creditor_addr=loan['creditor_address'] or ''
+                creditor_city=(loan['creditor_city'] or '').rsplit('/',1)
+                creditor_cep=re.search(r'\bCEP\s*(\d{5})-?(\d{3})',creditor_addr,re.I)
+                creditor_base=re.split(r'\s+-\s+CEP',creditor_addr,flags=re.I)[0]
+                credit_address=st.text_input('ENDEREÇO DO CREDOR (INCLUIR NÚMERO)',value=creditor_base)
+                a,b,c,d=st.columns([2,2,1,1])
+                credit_district=a.text_input('BAIRRO DO CREDOR')
+                credit_town=b.text_input('CIDADE DO CREDOR',value=creditor_city[0])
+                credit_uf=c.text_input('UF DO CREDOR',value=creditor_city[1].strip() if len(creditor_city)==2 else '',max_chars=2)
+                credit_postal=d.text_input('CEP DO CREDOR',value=''.join(creditor_cep.groups()) if creditor_cep else '',max_chars=9)
+                beneficiary_fields={'endereco':credit_address,'bairro':credit_district,'cidade':credit_town,'uf':credit_uf,'cep':credit_postal}
+                authorized=st.checkbox('CONFIRMO QUE O CREDOR INTEGRA O GRUPO E O RECEBIMENTO NESTA CONTA ESTÁ AUTORIZADO PELO INTER.')
             days=st.number_input('DIAS PARA RECEBIMENTO APÓS O VENCIMENTO',min_value=0,max_value=60,value=30,step=1)
             confirm=st.checkbox('CONFIRMO O PAGADOR, O CREDOR, OS VALORES E A EMISSÃO DE COBRANÇAS REAIS NO INTER.')
             submitted=st.form_submit_button('GERAR BOLEPIX SELECIONADOS',type='primary')
         if submitted:
             if all_installments: selection=valid
             if not confirm or not selection: st.warning('SELECIONE AS PARCELAS E CONFIRME A EMISSÃO.')
+            elif third and not authorized: st.warning('CONFIRME A AUTORIZAÇÃO PARA ESTE CREDOR DO GRUPO.')
             elif len(selection)>10: st.warning('EMITA EM LOTES DE ATÉ 10 PARCELAS PARA RESPEITAR OS LIMITES DA API.')
             else:
                 msg=[]
                 try:
+                    beneficiary=inter.beneficiary_data(creditor,beneficiary_fields) if third else None
                     payer=inter.payer_data(person,{'endereco':street,'numero':number,'bairro':district,'cidade':town,'uf':uf,'cep':postal})
                     with st.spinner('SOLICITANDO EMISSÃO AO INTER...'):
                         with inter.API(s,write=True) as api:
                             for r in selection:
                                 try:
-                                    ref=inter.issue(db,api,r['id'],r['saldo'],payer,int(days))
+                                    ref=inter.issue(db,api,r['id'],r['saldo'],payer,int(days),expected_creditor=creditor,beneficiary=beneficiary,authorized=authorized)
                                     msg.append(f"PARCELA {r['number']}: EMISSÃO SOLICITADA.")
                                     try: inter.sync_one(db,api,ref)
                                     except inter.InterError: pass
@@ -184,14 +226,16 @@ def render(db,query,config,select_debtor,view):
                 except Exception: st.error('EMISSÃO INTERROMPIDA. CONSULTE O HISTÓRICO ANTES DE REPETIR.')
     if charges:
         st.subheader('HISTÓRICO DE COBRANÇAS')
-        st.dataframe([{'PARCELA':ch['number'],'REFERÊNCIA':ch['ref'],'VALOR':formatted(ch['amount']),
+        st.dataframe([{'PARCELA':ch['number'],'CREDOR':ch['creditor_name'] or 'CREDOR HISTÓRICO','REFERÊNCIA':ch['ref'],'VALOR':formatted(ch['amount']),
                        'VENCIMENTO':ch['due'].strftime('%d/%m/%Y'),'SITUAÇÃO':LABELS[ch['state']],
                        'RECEBIMENTO':ch['paid_date'],'MEIO':ch['paid_method'],'OBSERVAÇÃO':ch['message']} for ch in charges],hide_index=True)
 
 def show_charge(db,config,s,configured,ch):
     ref=ch['ref']
-    same_account=configured and ch['account']==s.account and ch['creditor_tax']==s.tax
+    same_account=configured and inter.receiver_matches(s,ch)
     st.caption('REFERÊNCIA '+ref)
+    if ch.get('creditor_name'): st.caption('CREDOR: '+ch['creditor_name'])
+    if same_account: st.caption('RECEBIMENTO INTER: ••••'+s.account[-4:])
     if ch['message']: st.warning(ch['message'])
     if ch['state']=='RECEBIDO':
         st.success('BAIXA CONFIRMADA: '+str(ch['paid_date'])+' • '+str(ch['paid_method'])+' • '+formatted(ch['amount']))

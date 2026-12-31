@@ -2205,7 +2205,7 @@ def consultas_credito_page(ready, embedded=False):
 
 scpc_ready=preparar_scpc()
 from ontera_inter_ui import PAGE as INTER_PAGE, render as inter_page
-st.sidebar.title('Sistema • V3.8.0 WEB')
+st.sidebar.title('Sistema • V3.8.1 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas','Renegociações',SCPC_PAGE,INTER_PAGE]
 icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎','↔','⌕','＄']
@@ -2657,16 +2657,30 @@ elif page=='Controle de caixa':
     start=a.date_input('Data inicial',value=today_br().replace(day=1),format='DD/MM/YYYY',key='cash_start')
     end=b.date_input('Data final',value=today_br(),format='DD/MM/YYYY',key='cash_end')
     if start>end: st.error('PERÍODO INVÁLIDO.'); st.stop()
-    cash=query("""SELECT pay.id,pay.paid,pay.amount,pay.charges,pay.discount,pay.memo,pay.reversed,i.loan,i.number,p.name AS cliente FROM payments pay JOIN installments i ON i.id=pay.installment JOIN loans l ON l.id=i.loan JOIN people p ON p.id=l.client WHERE pay.paid BETWEEN %s AND %s ORDER BY pay.paid DESC,pay.id DESC""",(start,end))
+    cash=query("""SELECT pay.id,pay.paid,pay.amount,pay.charges,pay.discount,pay.memo,pay.reversed,i.loan,i.number,p.name AS cliente,l.creditor AS creditor_id,c.name AS credor FROM payments pay JOIN installments i ON i.id=pay.installment JOIN loans l ON l.id=i.loan JOIN people p ON p.id=l.client LEFT JOIN people c ON c.id=l.creditor WHERE pay.paid BETWEEN %s AND %s ORDER BY pay.paid DESC,pay.id DESC""",(start,end))
+    creditors={x['creditor_id']:x['credor'] or 'CREDOR NÃO IDENTIFICADO' for x in cash}
+    creditor_options=sorted(creditors,key=lambda k:(creditors[k].casefold(),str(k)))
+    chosen_creditor=st.selectbox('CREDOR',['TODOS']+creditor_options,
+        format_func=lambda k:'TODOS OS CREDORES' if k=='TODOS' else f'{creditors[k]} — {k}',
+        key='cash_creditor_filter')
+    if chosen_creditor!='TODOS': cash=[x for x in cash if x['creditor_id']==chosen_creditor]
     active=[x for x in cash if not x['reversed']]
     a,b,c=st.columns(3)
     a.metric('Total recebido','R$ '+money(sum(x['amount'] for x in active)))
     b.metric('Recebimentos',sum(x['amount']>0 for x in active))
     c.metric('Valores estornados','R$ '+money(sum(x['amount'] for x in cash if x['reversed'])))
+    if chosen_creditor=='TODOS' and active:
+        totals={}
+        for x in active:
+            key=x['creditor_id']
+            totals[key]=totals.get(key,0)+x['amount']
+        st.subheader('RECEBIMENTOS POR CREDOR')
+        st.dataframe([{'CREDOR':creditors[k],'RECEBIDO (R$)':float(totals[k])} for k in creditor_options if k in totals],
+            hide_index=True,column_config={'RECEBIDO (R$)':st.column_config.NumberColumn(format='R$ %.2f')})
     show=st.checkbox('Exibir também pagamentos estornados')
     display=cash if show else active
     if display:
-        df=upper_frame(pd.DataFrame([{'DATA':x['paid'].strftime('%d/%m/%Y'),'CONTRATO':x['loan'],'PARCELA':x['number'],'CLIENTE':x['cliente'],'RECEBIDO (R$)':float(x['amount']),'ENCARGOS LANÇADOS (R$)':float(x['charges']),'DESCONTO (R$)':float(x['discount']),'SITUAÇÃO':'ESTORNADO' if x['reversed'] else 'ATIVO','OBSERVAÇÃO':x['memo']} for x in display]))
+        df=upper_frame(pd.DataFrame([{'DATA':x['paid'].strftime('%d/%m/%Y'),'CONTRATO':x['loan'],'PARCELA':x['number'],'CLIENTE':x['cliente'],'CREDOR':x['credor'],'RECEBIDO (R$)':float(x['amount']),'ENCARGOS LANÇADOS (R$)':float(x['charges']),'DESCONTO (R$)':float(x['discount']),'SITUAÇÃO':'ESTORNADO' if x['reversed'] else 'ATIVO','OBSERVAÇÃO':x['memo']} for x in display]))
         st.dataframe(df,hide_index=True,column_config={col:st.column_config.NumberColumn(format='R$ %.2f') for col in df.columns if col.endswith('(R$)')})
         st.download_button('Exportar caixa em Excel',excel(df),'controle_caixa.xlsx')
     else: st.info('NENHUM RECEBIMENTO NO PERÍODO.')
