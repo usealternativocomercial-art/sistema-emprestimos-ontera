@@ -5,6 +5,7 @@ from decimal import Decimal
 import streamlit as st
 from streamlit.components.v1 import html
 import ontera_inter as inter
+import ontera_inter_invoice as invoice
 
 PAGE='Cobranças — Banco Inter'
 LABELS={'RESERVADA':'EMISSÃO A CONFIRMAR','EM_PROCESSAMENTO':'EM PROCESSAMENTO',
@@ -50,6 +51,7 @@ def page_auto_sync(db,config):
     try:
         with inter.API(s) as api: n,p,e=inter.sync_batch(db,api,limit=10)
         if n:
+            st.session_state.pop('inter_invoice_prepared',None)
             st.session_state['inter_message']=f'ATUALIZAÇÃO AUTOMÁTICA: {n} CONSULTADAS • {p} BAIXAS • {e} PENDÊNCIAS DE CONSULTA.'
             st.rerun()
     except Exception:
@@ -97,6 +99,7 @@ def render(db,query,config,select_debtor,view,read_client_address):
                 st.success('AUTENTICAÇÃO E CONSULTA INTER CONFIRMADAS. TESTE NÃO EMITIU NENHUMA COBRANÇA.')
             except inter.InterError as e: st.error(str(e))
         if st.button('ATUALIZAR COBRANÇAS / CONCILIAR',key='inter_scan'):
+            st.session_state.pop('inter_invoice_prepared',None)
             with st.spinner('CONSULTANDO O BANCO INTER...'):
                 try:
                     with inter.API(s) as api: n,p,e=inter.sync_batch(db,api)
@@ -166,7 +169,7 @@ def render(db,query,config,select_debtor,view,read_client_address):
             b.write('**SALDO: '+formatted(r['saldo'])+'**')
             c.write(LABELS[ch['state']] if ch else 'SEM BOLEPIX')
             if ch and ch['state'] not in ('CANCELADO','EXPIRADO','FALHA_EMISSAO'):
-                show_charge(db,config,s,configured,ch)
+                show_charge(db,config,s,configured,ch,debtor=debtor,creditor=creditor)
             elif r['saldo']>=Decimal('2.50') and r['due']>=inter.today() and not r.get('renegotiated'):
                 valid.append(r)
             elif r['saldo']>0 and r['due']<inter.today():
@@ -247,7 +250,36 @@ def render(db,query,config,select_debtor,view,read_client_address):
                        'VENCIMENTO':ch['due'].strftime('%d/%m/%Y'),'SITUAÇÃO':LABELS[ch['state']],
                        'RECEBIMENTO':ch['paid_date'],'MEIO':ch['paid_method'],'OBSERVAÇÃO':ch['message']} for ch in charges],hide_index=True)
 
-def show_charge(db,config,s,configured,ch):
+def show_invoice(db,s,ch,debtor,creditor):
+    """Prepare on demand so ordinary page reruns do not call the bank."""
+    ref=ch['ref']
+    state_key='inter_invoice_prepared'
+    if st.button('GERAR FATURA MINIMALISTA PDF',key='inter_invoice_'+ref,type='primary'):
+        st.session_state.pop(state_key,None)
+        try:
+            with st.spinner('CONFERINDO OS CÓDIGOS OFICIAIS NO INTER...'):
+                with inter.API(s) as api:
+                    details=invoice.fetch_invoice(db,api,ref,debtor,creditor)
+                pdf=invoice.make_invoice(details)
+            st.session_state[state_key]={'ref':ref,'remote':str(ch['remote_id']),
+                'pdf':pdf,'at':inter.time.monotonic(),'creditor':ch['creditor_tax'],
+                'payer':inter.digits(debtor.get('tax'))}
+        except inter.InterError as e:
+            st.warning(str(e))
+        except Exception:
+            st.error('FATURA NÃO GERADA. O BOLETO ORIGINAL CONTINUA DISPONÍVEL.')
+    saved=st.session_state.get(state_key)
+    if (saved and saved.get('ref')==ref and saved.get('remote')==str(ch['remote_id'])
+            and saved.get('creditor')==ch['creditor_tax']
+            and saved.get('payer')==inter.digits(debtor.get('tax'))
+            and inter.time.monotonic()-saved.get('at',0)<=300):
+        # Session-local only, and shortly expiring. The bank is not queried during download.
+        st.download_button('BAIXAR FATURA PDF',saved['pdf'],
+            f"fatura_ontera_{ch['loan']}_{ch['number']}.pdf",mime='application/pdf',
+            key='inter_invoice_pdf_'+ref,type='primary')
+        st.caption('FATURA COMPLEMENTAR • USE APENAS UM DOS MEIOS DE PAGAMENTO.')
+
+def show_charge(db,config,s,configured,ch,*,debtor,creditor):
     ref=ch['ref']
     same_account=configured and inter.receiver_matches(s,ch)
     st.caption('REFERÊNCIA '+ref)
@@ -261,12 +293,14 @@ def show_charge(db,config,s,configured,ch):
         st.success('BAIXA CONFIRMADA: '+str(ch['paid_date'])+' • '+str(ch['paid_method'])+' • '+formatted(ch.get('paid_amount') or ch['amount']))
         return
     if ch['state'] in ('A_RECEBER','ATRASADO') and same_account:
+        if ch.get('remote_id'):
+            show_invoice(db,s,ch,debtor,creditor)
         a,b=st.columns(2)
         if ch['has_pdf']:
             # Fetch only for the chosen contract and a real payable bank charge.
             data=inter.read_charge(db,ref)
             if data and data['state'] in ('A_RECEBER','ATRASADO') and data['pdf']:
-                a.download_button('BAIXAR BOLETO PDF',bytes(data['pdf']),f"boleto_{ch['loan']}_{ch['number']}.pdf",mime='application/pdf',key='inter_pdf_'+ref)
+                a.download_button('BAIXAR BOLETO ORIGINAL',bytes(data['pdf']),f"boleto_{ch['loan']}_{ch['number']}.pdf",mime='application/pdf',key='inter_pdf_'+ref)
         else:
             a.info('PDF AINDA NÃO DISPONÍVEL.')
         with b:
@@ -274,6 +308,7 @@ def show_charge(db,config,s,configured,ch):
             else: st.info('PIX AINDA NÃO DISPONÍVEL. CONFIRA A CHAVE PIX DA CONTA.')
     if same_account and ch['state'] not in inter.FINAL:
         if st.button('ATUALIZAR SITUAÇÃO',key='inter_sync_'+ref):
+            st.session_state.pop('inter_invoice_prepared',None)
             try:
                 with inter.API(s) as api: inter.sync_one(db,api,ref)
                 st.rerun()
@@ -288,6 +323,7 @@ def show_charge(db,config,s,configured,ch):
                 if submit:
                     if not ack: st.warning('CONFIRME A SOLICITAÇÃO.')
                     else:
+                        st.session_state.pop('inter_invoice_prepared',None)
                         try:
                             with inter.API(s,write=True) as api: inter.cancel_charge(db,api,ref,reason)
                             st.rerun()
