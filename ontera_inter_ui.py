@@ -71,9 +71,9 @@ def render(db,query,config,select_debtor,view,read_client_address):
     st.title('COBRANÇAS — BANCO INTER')
     st.caption('BOLETO E PIX NA MESMA COBRANÇA • UMA COBRANÇA POR PARCELA • BAIXA SOMENTE APÓS CONFIRMAÇÃO DO BANCO')
     try:
-        if not st.session_state.get('_inter_schema_ready_381'):
+        if not st.session_state.get('_inter_schema_ready_387'):
             inter.initialize(db)
-            st.session_state['_inter_schema_ready_381']=True
+            st.session_state['_inter_schema_ready_387']=True
     except Exception:
         st.error('NÃO FOI POSSÍVEL PREPARAR AS TABELAS INTER. CONFIRA AS PERMISSÕES DO BANCO.')
         return
@@ -144,7 +144,7 @@ def render(db,query,config,select_debtor,view,read_client_address):
     rows=open_by_loan[lid]
     # Keep bank history in the database, but never include settled
     # installments in the operational issuance list/history below.
-    charges=query('SELECT ref,installment,number,loan,creditor_tax,creditor_id,creditor_name,receiver_tax,account,amount,due,state,remote_id,pix_code,payment_id,paid_date,paid_method,message,checked_at,created_at,pdf IS NOT NULL AS has_pdf FROM ontera_inter_charges WHERE loan=%s AND installment=ANY(%s) ORDER BY number,created_at DESC',(lid,[r['id'] for r in rows]))
+    charges=query('SELECT ref,installment,number,loan,creditor_tax,creditor_id,creditor_name,receiver_tax,account,amount,due,state,remote_id,pix_code,payment_id,paid_amount,paid_date,paid_method,message,checked_at,created_at,late_penalty_pct,late_mora_pct,late_window_days,pdf IS NOT NULL AS has_pdf FROM ontera_inter_charges WHERE loan=%s AND installment=ANY(%s) ORDER BY number,created_at DESC',(lid,[r['id'] for r in rows]))
     latest={}
     for ch in charges: latest.setdefault(ch['installment'],ch)
     valid=[]
@@ -173,7 +173,12 @@ def render(db,query,config,select_debtor,view,read_client_address):
                 st.caption('VENCIMENTO ORIGINAL JÁ PASSOU. NÃO É EMITIDA NOVA COBRANÇA COM DATA ALTERADA.')
     if valid and can_issue:
         st.subheader('GERAR BOLEPIX')
-        st.caption('CONFIRA OS DADOS DO PAGADOR. EMISSÃO PELO SALDO ATUAL, SEM NOVOS JUROS OU MULTAS. O VENCIMENTO ORIGINAL É PRESERVADO.')
+        st.caption('CONFIRA OS DADOS DO PAGADOR. EMISSÃO PELO SALDO ATUAL. O VENCIMENTO ORIGINAL É PRESERVADO.')
+        if s.late_fees:
+            st.info('ENCARGOS AUTOMÁTICOS APÓS O VENCIMENTO: MULTA ÚNICA DE 20% E JUROS DE MORA DE 20% AO MÊS, CALCULADOS PELO INTER.')
+            st.caption('APLIQUE SOMENTE AOS CONTRATOS COBERTOS PELA VALIDAÇÃO JURÍDICA. O VALOR NOMINAL DA PARCELA NÃO É ALTERADO.')
+        else:
+            st.caption('SEM NOVOS JUROS OU MULTAS AUTOMÁTICOS. ENCARGOS DESATIVADOS NOS SECRETS.')
         person=query('SELECT * FROM people WHERE id=%s',(debtor['id'],))[0]
         address_fields,uncertain=read_client_address(person)
         if uncertain:
@@ -200,7 +205,7 @@ def render(db,query,config,select_debtor,view,read_client_address):
                 creditor_base=re.split(r'\s+-\s+CEP',creditor_addr,flags=re.I)[0]
                 credit_address=st.text_input('ENDEREÇO DO CREDOR (INCLUIR NÚMERO)',value=creditor_base)
                 a,b,c,d=st.columns([2,2,1,1])
-                credit_district=a.text_input('BAIRRO DO CREDOR')
+                credit_district=a.text_input('BAIRRO DO CREDOR',value='BELA VISTA')
                 credit_town=b.text_input('CIDADE DO CREDOR',value=creditor_city[0])
                 credit_uf=c.text_input('UF DO CREDOR',value=creditor_city[1].strip() if len(creditor_city)==2 else '',max_chars=2)
                 credit_postal=d.text_input('CEP DO CREDOR',value=''.join(creditor_cep.groups()) if creditor_cep else '',max_chars=9)
@@ -248,9 +253,12 @@ def show_charge(db,config,s,configured,ch):
     st.caption('REFERÊNCIA '+ref)
     if ch.get('creditor_name'): st.caption('CREDOR: '+ch['creditor_name'])
     if same_account: st.caption('RECEBIMENTO INTER: ••••'+s.account[-4:])
+    penalty,mora,_=inter.late_terms(ch)
+    if penalty or mora:
+        st.caption(f'ENCARGOS DESTA EMISSÃO: MULTA {penalty:.2f}% • MORA MENSAL {mora:.2f}%'.replace('.',','))
     if ch['message']: st.warning(ch['message'])
     if ch['state']=='RECEBIDO':
-        st.success('BAIXA CONFIRMADA: '+str(ch['paid_date'])+' • '+str(ch['paid_method'])+' • '+formatted(ch['amount']))
+        st.success('BAIXA CONFIRMADA: '+str(ch['paid_date'])+' • '+str(ch['paid_method'])+' • '+formatted(ch.get('paid_amount') or ch['amount']))
         return
     if ch['state'] in ('A_RECEBER','ATRASADO') and same_account:
         a,b=st.columns(2)

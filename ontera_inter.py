@@ -9,13 +9,15 @@ import time
 import uuid
 from contextlib import contextmanager
 from datetime import date, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from zoneinfo import ZoneInfo
 
 BASE = 'https://cdpj.partners.bancointer.com.br'
 PATH = '/cobranca/v3/cobrancas'
 ACTIVE = ('RESERVADA','EM_PROCESSAMENTO','A_RECEBER','ATRASADO','CANCELAMENTO','REVISAR','PROTESTO')
 FINAL = ('RECEBIDO','CANCELADO','EXPIRADO','FALHA_EMISSAO')
+LATE_PENALTY_PCT = Decimal('20.00')
+LATE_MORA_PCT = Decimal('20.00')
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS ontera_inter_charges (
     ref text PRIMARY KEY,
@@ -102,6 +104,12 @@ CREATE INDEX IF NOT EXISTS ontera_inter_receiver_sync
 ON ontera_inter_charges(account,receiver_tax,checked_at,created_at)
 WHERE state NOT IN ('RECEBIDO','CANCELADO','EXPIRADO','FALHA_EMISSAO');
 """
+MIGRATION_387 = """
+-- Snapshot of the terms used at issuance. Existing charges retain zero rates.
+ALTER TABLE ontera_inter_charges ADD COLUMN IF NOT EXISTS late_penalty_pct numeric(5,2) NOT NULL DEFAULT 0 CHECK(late_penalty_pct>=0 AND late_penalty_pct<=100);
+ALTER TABLE ontera_inter_charges ADD COLUMN IF NOT EXISTS late_mora_pct numeric(5,2) NOT NULL DEFAULT 0 CHECK(late_mora_pct>=0 AND late_mora_pct<=100);
+ALTER TABLE ontera_inter_charges ADD COLUMN IF NOT EXISTS late_window_days smallint NOT NULL DEFAULT 0 CHECK(late_window_days BETWEEN 0 AND 60);
+"""
 BALANCE = """
 SELECT i.id,i.loan,i.number,i.due,p.tax AS payer_tax,p.name AS payer_name,
        c.tax AS creditor_tax,c.id AS creditor_id,c.name AS creditor_name,
@@ -167,6 +175,8 @@ class Settings:
         self.tax=digits(get('INTER_CREDITOR_TAX'))
         self.enabled=enabled(get('INTER_ENABLED'))
         self.centralized=enabled(get('INTER_CENTRALIZED_RECEIPTS'))
+        # One-time opt-in for contracts covered by the legal review.
+        self.late_fees=enabled(get('INTER_LATE_FEES_ENABLED'))
     def validate(self):
         if not (self.id and self.secret and self.account and len(self.tax) in (11,14)):
             raise InterError('CONFIGURE CLIENT ID, CLIENT SECRET, CONTA E CPF/CNPJ DO TITULAR DA CONTA INTER.')
@@ -276,6 +286,12 @@ def initialize(db):
             AND attnotnull AND NOT attisdropped) AS ready""").fetchone()['ready']
         if not migrated:
             conn.execute(MIGRATION_381)
+        fees_ready=conn.execute("""SELECT count(*)=3 AS ready FROM pg_attribute
+            WHERE attrelid=to_regclass('ontera_inter_charges')
+            AND attname IN ('late_penalty_pct','late_mora_pct','late_window_days')
+            AND attnotnull AND NOT attisdropped""").fetchone()['ready']
+        if not fees_ready:
+            conn.execute(MIGRATION_387)
 
 def balance(conn,iid):
     if not conn.execute('SELECT id FROM installments WHERE id=%s FOR UPDATE',(iid,)).fetchone():
@@ -348,6 +364,9 @@ def authorized_beneficiary(s,current,expected_creditor=None,beneficiary=None,aut
 def reserve(db,s,iid,expected,payer,days,*,expected_creditor=None,beneficiary=None,authorized=False):
     if not s.enabled: raise InterError('EMISSÃO INTER DESATIVADA.')
     s.validate()
+    if type(days) is not int or not 0<=days<=60:
+        raise InterError('DIAS PARA RECEBIMENTO DEVE SER UM INTEIRO DE 0 A 60.')
+    penalty,mora=(LATE_PENALTY_PCT,LATE_MORA_PCT) if s.late_fees else (Decimal('0'),Decimal('0'))
     with db() as conn:
         current=balance(conn,iid)
         if current['blocked']: raise InterError('PARCELA VINCULADA A RENEGOCIAÇÃO NÃO ELEGÍVEL.')
@@ -364,12 +383,16 @@ def reserve(db,s,iid,expected,payer,days,*,expected_creditor=None,beneficiary=No
           state NOT IN ('CANCELADO','EXPIRADO','FALHA_EMISSAO')""",(iid,)).fetchone():
             raise InterError('JÁ EXISTE UMA COBRANÇA PARA ESTA PARCELA.')
         ref='O'+secrets.token_hex(7).upper()
-        conn.execute("""INSERT INTO ontera_inter_charges(ref,installment,loan,number,creditor_tax,receiver_tax,creditor_id,creditor_name,account,payer_tax,amount,due)
-          VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",(ref,iid,current['loan'],current['number'],digits(current['creditor_tax']),s.tax,current['creditor_id'],current['creditor_name'],s.account,payer['cpfCnpj'],expected,current['due']))
+        conn.execute("""INSERT INTO ontera_inter_charges(ref,installment,loan,number,creditor_tax,receiver_tax,creditor_id,creditor_name,account,payer_tax,amount,due,late_penalty_pct,late_mora_pct,late_window_days)
+          VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",(ref,iid,current['loan'],current['number'],digits(current['creditor_tax']),s.tax,current['creditor_id'],current['creditor_name'],s.account,payer['cpfCnpj'],expected,current['due'],penalty,mora,days))
     payload={'seuNumero':ref,'valorNominal':float(expected),'dataVencimento':str(current['due']),
              'numDiasAgenda':days,'pagador':payer}
     if final_beneficiary is not None:
         payload['beneficiarioFinal']=final_beneficiary
+    if penalty:
+        payload['multa']={'codigo':'PERCENTUAL','taxa':float(penalty)}
+    if mora:
+        payload['mora']={'codigo':'TAXAMENSAL','taxa':float(mora)}
     return ref,payload
 
 def mark_error(db,ref,message):
@@ -390,6 +413,52 @@ def issue(db,api,iid,expected,payer,days,**authorization):
         mark_error(db,ref,str(e)+' RESERVA MANTIDA PARA EVITAR DUPLICIDADE.')
         raise InterError('EMISSÃO NÃO CONFIRMADA; RESERVA MANTIDA. ATUALIZE A CONSULTA, NÃO REEMITA.') from None
     return ref
+
+def late_terms(ch):
+    """Old charges retain their original zero rates."""
+    penalty=amount(ch.get('late_penalty_pct',0))
+    mora=amount(ch.get('late_mora_pct',0))
+    days=ch.get('late_window_days',0)
+    if not (0<=penalty<=100 and 0<=mora<=100 and type(days) is int and 0<=days<=60):
+        raise InterError('ENCARGOS ORIGINAIS INVÁLIDOS; CONFIRA A COBRANÇA.')
+    return penalty,mora,days
+
+def verify_late_terms(c,ch):
+    """Check registered bank terms against the issuance snapshot."""
+    penalty,mora,_=late_terms(ch)
+    for name,code,rate in (('multa','PERCENTUAL',penalty),('mora','TAXAMENSAL',mora)):
+        if not rate:
+            continue
+        item=c.get(name)
+        if not isinstance(item,dict) or item.get('codigo')!=code or amount(item.get('taxa'))!=rate:
+            raise InterError('ENCARGOS REGISTRADOS NO INTER NÃO CONFEREM; CONSULTE O BANCO.')
+    if (penalty or mora) and str(c.get('dataVencimento'))!=str(ch['due']):
+        raise InterError('VENCIMENTO ORIGINAL NÃO CONFIRMADO NO INTER.')
+
+def payment_values(c,ch,d):
+    """Return bank-confirmed gross and actual additional amount, not an estimate."""
+    gross=amount(c.get('valorTotalRecebido'))
+    nominal=amount(ch['amount'])
+    extra=gross-nominal
+    penalty,mora,days=late_terms(ch)
+    if extra<0 or (extra>0 and not (penalty or mora)):
+        raise InterError('VALOR RECEBIDO DIVERGENTE; CONFERÊNCIA MANUAL NECESSÁRIA.')
+    if penalty or mora:
+        verify_late_terms(c,ch)
+        if c.get('descontos') or c.get('desconto'):
+            raise InterError('DESCONTO NO INTER NÃO PREVISTO; CONFERÊNCIA MANUAL NECESSÁRIA.')
+    if extra>0:
+        elapsed=(d-ch['due']).days
+        if elapsed<=0 or elapsed>days:
+            raise InterError('ENCARGOS FORA DO PERÍODO DA COBRANÇA; CONFERÊNCIA MANUAL.')
+        # Broad sanity ceiling, not a calculation of what the payer owes.
+        # Allow a whole month per 28 days and rounding of each fee separately.
+        # Never compute or add a fee locally.
+        months=(elapsed+27)//28
+        ceiling=(nominal*(penalty+mora*months)/100).quantize(Decimal('0.01'),rounding=ROUND_CEILING)+Decimal('0.02')
+        if extra>ceiling:
+            raise InterError('ACRÉSCIMO BANCÁRIO FORA DO LIMITE DE CONFERÊNCIA; NÃO LANÇADO.')
+    return gross,extra
 
 def checked_response(data,ch):
     """Trust only an authenticated GET to the known bank account, never user/webhook JSON."""
@@ -412,12 +481,13 @@ def checked_response(data,ch):
     state=c.get('situacao')
     if state not in ('EM_PROCESSAMENTO','A_RECEBER','ATRASADO','PROTESTO','MARCADO_RECEBIDO')+FINAL:
         raise InterError('SITUAÇÃO BANCÁRIA NÃO RECONHECIDA.')
+    if state in ('A_RECEBER','ATRASADO'):
+        verify_late_terms(c,ch)
     if state=='RECEBIDO':
         if c.get('origemRecebimento') not in ('PIX','BOLETO'):
             raise InterError('FORMA DO RECEBIMENTO NÃO CONFIRMADA.')
-        if amount(c.get('valorTotalRecebido'))!=ch['amount']:
-            raise InterError('VALOR RECEBIDO DIVERGENTE; CONFERÊNCIA MANUAL NECESSÁRIA.')
         d=paid_day(c.get('dataSituacao') or c.get('dataHoraSituacao'))
+        payment_values(c,ch,d)
         return state,d,c['origemRecebimento'],None
     pix=data.get('pix') or {}
     code=pix.get('pixCopiaECola') if isinstance(pix,dict) else None
@@ -447,6 +517,8 @@ def sync_one(db,api,ref):
             conn.execute("""UPDATE ontera_inter_charges SET state='REVISAR',message=%s,checked_at=now()
                 WHERE ref=%s AND state NOT IN ('RECEBIDO','CANCELADO','EXPIRADO','FALHA_EMISSAO')""",(str(e),ref))
         return False
+    if state=='RECEBIDO':
+        gross,extra=payment_values(data['cobranca'],ch,d)
     if state=='MARCADO_RECEBIDO': state='REVISAR'
     pdf=None
     if state in ('A_RECEBER','ATRASADO') and not ch['pdf']:
@@ -460,15 +532,17 @@ def sync_one(db,api,ref):
             if (current['blocked'] or current['balance']!=locked['amount'] or digits(current['creditor_tax'])!=locked['creditor_tax']
                 or digits(current['payer_tax'])!=locked['payer_tax']
                 or (locked.get('creditor_id') is not None and current.get('creditor_id')!=locked['creditor_id'])
-                or not receiver_matches(api.s,locked)):
+                or not receiver_matches(api.s,locked) or late_terms(ch)!=late_terms(locked)
+                or str(locked['remote_id'])!=str(ch['remote_id']) or locked['due']!=ch['due']
+                or locked['amount']!=ch['amount']):
                 conn.execute("UPDATE ontera_inter_charges SET state='REVISAR', message=%s,paid_amount=%s,paid_date=%s,paid_method=%s,checked_at=now() WHERE ref=%s",
-                             ('PAGAMENTO BANCÁRIO CONFIRMADO, MAS SALDO/CREDOR/PAGADOR ALTERADO. NÃO LANÇADO.',locked['amount'],d,method,ref))
+                             ('PAGAMENTO BANCÁRIO CONFIRMADO, MAS SALDO/CREDOR/PAGADOR OU ENCARGOS ALTERADOS. NÃO LANÇADO.',gross,d,method,ref))
                 return False
             conn.execute("SELECT set_config('ontera.inter_settlement_ref',%s,true)",(ref,))
             payment=conn.execute("""INSERT INTO payments(installment,paid,amount,charges,discount,memo)
-                VALUES(%s,%s,%s,0,0,%s) RETURNING id""",(locked['installment'],d,locked['amount'],'BANCO INTER — '+method+' — '+ref)).fetchone()['id']
+                VALUES(%s,%s,%s,%s,0,%s) RETURNING id""",(locked['installment'],d,gross,extra,'BANCO INTER — '+method+' — '+ref)).fetchone()['id']
             conn.execute("""UPDATE ontera_inter_charges SET state='RECEBIDO',payment_id=%s,
-                paid_amount=amount,paid_date=%s,paid_method=%s,message=NULL,checked_at=now() WHERE ref=%s""",(payment,d,method,ref))
+                paid_amount=%s,paid_date=%s,paid_method=%s,message=NULL,checked_at=now() WHERE ref=%s""",(payment,gross,d,method,ref))
             return True
         # Do not return a cancelled-request charge to payable display while the bank processes.
         if locked['state']=='CANCELAMENTO' and state not in FINAL: state='CANCELAMENTO'
