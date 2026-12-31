@@ -165,9 +165,8 @@ def render(db,query,config,select_debtor,view):
         parts=[x.strip() for x in base_address.split(',') if x.strip()]
         # The previous version saved a combined address; only exact fields are
         # prefilled conservatively. Confirm number and district manually.
-        authorized=False
         beneficiary_fields=None
-        with st.form('inter_issue_'+str(lid)):
+        with st.form('inter_issue_'+str(lid),enter_to_submit=False):
             st.write(f"**PAGADOR:** {person['name']} — {person['tax']}")
             selection=st.multiselect('PARCELAS A EMITIR',valid,format_func=lambda r:f"{r['number']} — {r['due'].strftime('%d/%m/%Y')} — {formatted(r['saldo'])}")
             all_installments=st.checkbox('SELECIONAR TODAS AS PARCELAS ELEGÍVEIS (ATÉ 10)')
@@ -193,14 +192,12 @@ def render(db,query,config,select_debtor,view):
                 credit_uf=c.text_input('UF DO CREDOR',value=creditor_city[1].strip() if len(creditor_city)==2 else '',max_chars=2)
                 credit_postal=d.text_input('CEP DO CREDOR',value=''.join(creditor_cep.groups()) if creditor_cep else '',max_chars=9)
                 beneficiary_fields={'endereco':credit_address,'bairro':credit_district,'cidade':credit_town,'uf':credit_uf,'cep':credit_postal}
-                authorized=st.checkbox('CONFIRMO QUE O CREDOR INTEGRA O GRUPO E O RECEBIMENTO NESTA CONTA ESTÁ AUTORIZADO PELO INTER.')
             days=st.number_input('DIAS PARA RECEBIMENTO APÓS O VENCIMENTO',min_value=0,max_value=60,value=30,step=1)
-            confirm=st.checkbox('CONFIRMO O PAGADOR, O CREDOR, OS VALORES E A EMISSÃO DE COBRANÇAS REAIS NO INTER.')
+            st.caption('AO CLICAR EM GERAR, SERÃO EMITIDAS COBRANÇAS REAIS NO BANCO INTER.')
             submitted=st.form_submit_button('GERAR BOLEPIX SELECIONADOS',type='primary')
         if submitted:
             if all_installments: selection=valid
-            if not confirm or not selection: st.warning('SELECIONE AS PARCELAS E CONFIRME A EMISSÃO.')
-            elif third and not authorized: st.warning('CONFIRME A AUTORIZAÇÃO PARA ESTE CREDOR DO GRUPO.')
+            if not selection: st.warning('SELECIONE AS PARCELAS PARA EMITIR.')
             elif len(selection)>10: st.warning('EMITA EM LOTES DE ATÉ 10 PARCELAS PARA RESPEITAR OS LIMITES DA API.')
             else:
                 msg=[]
@@ -211,7 +208,9 @@ def render(db,query,config,select_debtor,view):
                         with inter.API(s,write=True) as api:
                             for r in selection:
                                 try:
-                                    ref=inter.issue(db,api,r['id'],r['saldo'],payer,int(days),expected_creditor=creditor,beneficiary=beneficiary,authorized=authorized)
+                                    # The configured bank authorization covers the group's authorized creditors.
+                                    # The explicit submit button is the issuance confirmation.
+                                    ref=inter.issue(db,api,r['id'],r['saldo'],payer,int(days),expected_creditor=creditor,beneficiary=beneficiary,authorized=bool(s.centralized and submitted))
                                     msg.append(f"PARCELA {r['number']}: EMISSÃO SOLICITADA.")
                                     try: inter.sync_one(db,api,ref)
                                     except inter.InterError: pass

@@ -231,7 +231,7 @@ if not st.session_state.get('auth'):
 def initialize_base_schema():
     # Once per authenticated session, not per input interaction. Mark success
     # only after the transaction commits; retries remain possible on failure.
-    if st.session_state.get('_base_schema_ready_376'):
+    if st.session_state.get('_base_schema_ready_383'):
         return
     try:
         with db() as conn:
@@ -241,6 +241,7 @@ def initialize_base_schema():
             CREATE TABLE IF NOT EXISTS installments(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, loan integer REFERENCES loans(id), number integer, due date, capital numeric(18,2), interest numeric(18,2), UNIQUE(loan,number));
             CREATE TABLE IF NOT EXISTS payments(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, installment bigint REFERENCES installments(id), paid date, amount numeric(18,2), charges numeric(18,2), discount numeric(18,2), memo text, reversed boolean DEFAULT false);''')
             conn.execute('''ALTER TABLE people ADD COLUMN IF NOT EXISTS credit_limit numeric(18,2), ADD COLUMN IF NOT EXISTS income numeric(18,2), ADD COLUMN IF NOT EXISTS workplace text, ADD COLUMN IF NOT EXISTS guarantee text;''')
+            conn.execute("ALTER TABLE people ADD COLUMN IF NOT EXISTS address_parts jsonb")
             conn.execute("""CREATE TABLE IF NOT EXISTS client_attachments(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, person bigint NOT NULL REFERENCES people(id), category text NOT NULL, filename text NOT NULL, mime text NOT NULL, content bytea NOT NULL);""")
             # Persistent six-digit codes; migration is transactional and serialized.
             conn.execute("ALTER TABLE people ADD COLUMN IF NOT EXISTS client_code integer")
@@ -249,7 +250,7 @@ def initialize_base_schema():
             conn.execute("UPDATE people SET client_code=nextval('client_code_seq') WHERE kind='cliente' AND client_code IS NULL")
 
             conn.execute("""CREATE TABLE IF NOT EXISTS signature_requests(loan integer PRIMARY KEY REFERENCES loans(id), state text NOT NULL, remote_id text, details jsonb, created_at timestamptz DEFAULT now());""")
-        st.session_state['_base_schema_ready_376']=True
+        st.session_state['_base_schema_ready_383']=True
     except psycopg.Error:
         st.error('NÃO FOI POSSÍVEL INICIALIZAR O BANCO. CONFIRA A CONEXÃO E AS PERMISSÕES E TENTE NOVAMENTE.')
         st.stop()
@@ -500,6 +501,103 @@ def montar_endereco_cliente(cep,logradouro,numero,complemento,bairro,cidade,uf):
     if digits:
         endereco+=' - CEP '+digits[:5]+'-'+digits[5:]
     return endereco,cidade_uf
+
+ADDRESS_FIELDS=('cep','logradouro','numero','complemento','bairro','cidade','uf')
+
+def normalizar_campos_endereco(values):
+    result={k:str(values.get(k) or '').strip().upper() for k in ADDRESS_FIELDS}
+    digits=cep_digits(result['cep'])
+    result['cep']=digits[:5]+'-'+digits[5:] if digits else ''
+    return result
+
+def texto_campos_endereco(fields):
+    return montar_endereco_cliente(*(fields[k] for k in ADDRESS_FIELDS))
+
+def client_address_fields(person):
+    """Restore exact structured fields, or conservatively separate legacy text.
+
+    Legacy entries are never rewritten simply by opening or saving other data.
+    The old address/city remain canonical for contracts, Classic and Mobile.
+    """
+    import re
+    address=str(person.get('address') or '').strip()
+    city=str(person.get('city') or '').strip()
+    saved=person.get('address_parts')
+    if isinstance(saved,dict) and all(k in saved for k in ADDRESS_FIELDS):
+        try:
+            fields=normalizar_campos_endereco(saved)
+            composed=texto_campos_endereco(fields)
+            if composed==(address.upper(),city.upper()):
+                return fields,False
+        except (ValueError,TypeError):
+            pass
+    fields={k:'' for k in ADDRESS_FIELDS}
+    uf_match=re.fullmatch(r'(.+?)\s*[/\-]\s*([A-Za-z]{2})',city)
+    if uf_match:
+        fields['cidade'],fields['uf']=(v.strip().upper() for v in uf_match.groups())
+    else:
+        fields['cidade']=city.upper()
+    # Recognize the CEP suffix produced by the WEB and common older formats.
+    m=re.search(r'(?:\s*[-,;]\s*|\s+)CEP\s*:?\s*([0-9]{2}\.?[0-9]{3}-?[0-9]{3})\s*$',address,re.I)
+    text=address
+    if m:
+        digits=re.sub(r'[^0-9]','',m.group(1))
+        fields['cep']=digits[:5]+'-'+digits[5:]
+        text=text[:m.start()].rstrip(' ,;-')
+    # Remove municipality only if it matches the city actually saved.
+    has_city=False
+    if city and text.upper().endswith(', '+city.upper()):
+        text=text[:-(len(city)+2)].strip()
+        has_city=True
+    parts=[p.strip() for p in text.split(',') if p.strip()]
+    number_index=next((i for i,v in enumerate(parts) if i>0 and
+        re.fullmatch(r'(?:\d+[A-Za-z]?(?:[-/][0-9A-Za-z]+)?|S\s*/\s*N|SN|SEM N[ÚU]MERO)',v,re.I)),None)
+    uncertain=not has_city
+    if number_index is None:
+        fields['logradouro']=text.upper()
+        # Do not invent street/number/district from free-form older addresses.
+        uncertain=bool(text)
+    else:
+        fields['logradouro']=', '.join(parts[:number_index]).upper()
+        fields['numero']=parts[number_index].upper()
+        tail=parts[number_index+1:]
+        if len(tail)>=2:
+            fields['complemento']=', '.join(tail[:-1]).upper()
+            fields['bairro']=tail[-1].upper()
+            uncertain=uncertain or len(tail)>2
+        elif tail:
+            if re.match(r'^(?:AP(?:TO)?\.?|APARTAMENTO|CASA|BLOCO|SALA|LOJA|FUNDOS|ANDAR|CONJUNTO|QUADRA|LOTE)\b',tail[0],re.I):
+                fields['complemento']=tail[0].upper()
+            else:
+                fields['bairro']=tail[0].upper()
+            uncertain=True
+    if texto_campos_endereco(fields)!=(address.upper(),city.upper()):
+        uncertain=True
+    return fields,uncertain
+
+def preparar_edicao_endereco(original,values):
+    """Only write the address when a field was deliberately changed."""
+    previous,_=client_address_fields(original)
+    fields=normalizar_campos_endereco(values)
+    if fields==previous:
+        return original['address'],original['city'],None
+    address,city=texto_campos_endereco(fields)
+    return address,city,fields
+
+def exibir_endereco_cliente(person):
+    fields,uncertain=client_address_fields(person)
+    st.markdown('**ENDEREÇO**')
+    st.write('**Logradouro:**',fields['logradouro'] or 'Não informado')
+    a,b,c=st.columns([1,1,2])
+    a.write('**CEP:**',fields['cep'] or 'Não informado')
+    b.write('**Número:**',fields['numero'] or 'Não informado')
+    c.write('**Complemento:**',fields['complemento'] or 'Não informado')
+    a,b,c=st.columns([2,2,1])
+    a.write('**Bairro:**',fields['bairro'] or 'Não informado')
+    b.write('**Cidade:**',fields['cidade'] or 'Não informado')
+    c.write('**UF:**',fields['uf'] or 'Não informado')
+    if uncertain:
+        st.caption('ENDEREÇO ANTIGO ORGANIZADO A PARTIR DO TEXTO SALVO. CONFIRA OS CAMPOS AO EDITAR.')
 
 def campos_endereco_novo_cliente(prefix):
     st.subheader('Endereço')
@@ -1668,8 +1766,8 @@ def normalized_client_edit(row):
             result[field]=value if field in ('tax','phone','email','qualification') else value.upper()
     return result
 
-def save_client_edit(person_id, original, submitted):
-    import re
+def save_client_edit(person_id, original, submitted, address_parts=None):
+    import re, json
     before=normalized_client_edit(original)
     after=normalized_client_edit(submitted)
     if not all(after[k] for k in ('name','tax','address','city')):
@@ -1684,7 +1782,11 @@ def save_client_edit(person_id, original, submitted):
         digits=re.sub(r'[^0-9]','',after['tax'])
     if any(after[k] is not None and after[k]<0 for k in ('credit_limit','income')):
         raise ValueError('LIMITE E RENDA NÃO PODEM SER NEGATIVOS.')
-    if not changes:
+    if address_parts is not None:
+        address_parts=normalizar_campos_endereco(address_parts)
+        if texto_campos_endereco(address_parts)!=(after['address'],after['city']):
+            raise ValueError('ENDEREÇO INCONSISTENTE. CONFIRA OS CAMPOS.')
+    if not changes and address_parts is None:
         return False
     with db() as conn:
         # Serialize the duplicate check among simultaneous tax edits.
@@ -1696,6 +1798,10 @@ def save_client_edit(person_id, original, submitted):
         current=normalized_client_edit(latest)
         if any(current[k]!=before[k] and current[k]!=after[k] for k in changes):
             raise ValueError('O CADASTRO FOI ALTERADO EM OUTRA SESSÃO. CANCELE E ABRA A EDIÇÃO NOVAMENTE.')
+        if address_parts is not None:
+            if any(current[k]!=before[k] and current[k]!=after[k] for k in ('address','city')) or (
+                latest.get('address_parts')!=original.get('address_parts') and latest.get('address_parts')!=address_parts):
+                raise ValueError('O ENDEREÇO FOI ALTERADO EM OUTRA SESSÃO. CANCELE E ABRA A EDIÇÃO NOVAMENTE.')
         if 'tax' in changes or 'qualification' in changes:
             final_tax=changes.get('tax',current['tax'])
             final_qual=changes.get('qualification',current['qualification'])
@@ -1710,7 +1816,11 @@ def save_client_edit(person_id, original, submitted):
         # all user values are parameters. Other modules and attachments are untouched.
         columns=[k for k in CLIENT_EDIT_FIELDS if k in changes]
         assignments=', '.join(k+'=%s' for k in columns)
-        values=tuple(changes[k] for k in columns)+(person_id,)
+        values=tuple(changes[k] for k in columns)
+        if address_parts is not None:
+            assignments+=(', ' if assignments else '')+'address_parts=%s::jsonb'
+            values+=(json.dumps(address_parts,ensure_ascii=False),)
+        values+=(person_id,)
         saved=conn.execute("UPDATE people SET "+assignments+" WHERE id=%s AND kind='cliente' RETURNING id",values).fetchone()
         if saved is None:
             raise ValueError('CLIENTE NÃO LOCALIZADO.')
@@ -1718,46 +1828,58 @@ def save_client_edit(person_id, original, submitted):
 
 def client_edit_form(person, original):
     pid=person['id']
+    original_row=dict(original)
     original=normalized_client_edit(original)
+    prefix=f'edit_client_{pid}_'+str(st.session_state.get('client_edit_revision',0))
+    initial,uncertain=client_address_fields(original_row)
+    for field,value in initial.items():
+        st.session_state.setdefault(prefix+'_'+field,value)
+    enable_draft_keyboard()
     st.subheader('EDITAR CADASTRO')
     st.caption(f"CÓDIGO DO CLIENTE: {person['client_code']} (NÃO ALTERÁVEL)")
-    with st.form(f'edit_client_form_{pid}_{st.session_state.get("client_edit_revision",0)}'):
+    with st.container(border=True):
         a,b=st.columns(2)
-        name=a.text_input('Nome / razão social',value=original['name'],key=f'edit_client_name_{pid}')
-        tax=b.text_input('CPF/CNPJ',value=original['tax'],key=f'edit_client_tax_{pid}')
-        rg=a.text_input('RG',value=original['rg'],key=f'edit_client_rg_{pid}')
-        city=b.text_input('Cidade / UF',value=original['city'],key=f'edit_client_city_{pid}')
-        phone=a.text_input('Telefone',value=original['phone'],key=f'edit_client_phone_{pid}')
-        email=b.text_input('E-mail',value=original['email'],key=f'edit_client_email_{pid}')
-        address=st.text_area('Endereço completo',value=original['address'],key=f'edit_client_address_{pid}')
+        name=a.text_input('Nome / razão social',value=original['name'],key=prefix+'_name')
+        tax=b.text_input('CPF/CNPJ',value=original['tax'],key=prefix+'_tax')
+        rg=a.text_input('RG',value=original['rg'],key=prefix+'_rg')
+        phone=a.text_input('Telefone',value=original['phone'],key=prefix+'_phone')
+        email=b.text_input('E-mail',value=original['email'],key=prefix+'_email')
+        if uncertain:
+            st.caption('ENDEREÇO ANTIGO SEPARADO AUTOMATICAMENTE. CONFIRA OS CAMPOS; SE NÃO ALTERAR O ENDEREÇO, O TEXTO ANTERIOR SERÁ PRESERVADO.')
+        endereco_fields=campos_endereco_novo_cliente(prefix)
         qualifications=list(CLIENT_TYPES)
         if original['qualification'] not in qualifications:
             qualifications.append(original['qualification'])
         qualification=st.radio('Tipo de pessoa',qualifications,index=qualifications.index(original['qualification']),horizontal=True,
-                               format_func=lambda x:'PESSOA FÍSICA' if x==CLIENT_TYPES[0] else 'PESSOA JURÍDICA' if x==CLIENT_TYPES[1] else str(x).upper(),key=f'edit_client_type_{pid}')
+                               format_func=lambda x:'PESSOA FÍSICA' if x==CLIENT_TYPES[0] else 'PESSOA JURÍDICA' if x==CLIENT_TYPES[1] else str(x).upper(),key=prefix+'_type')
         st.markdown('**INFORMAÇÕES FINANCEIRAS**')
         a,b=st.columns(2)
-        limit=a.number_input('Limite (R$)',min_value=0.0,value=float(original['credit_limit']) if original['credit_limit'] is not None else None,step=100.0,format='%.2f',key=f'edit_client_limit_{pid}')
-        income=b.number_input('Renda mensal (R$)',min_value=0.0,value=float(original['income']) if original['income'] is not None else None,step=100.0,format='%.2f',key=f'edit_client_income_{pid}')
-        workplace=st.text_input('Local de trabalho',value=original['workplace'],key=f'edit_client_work_{pid}')
-        guarantee=st.text_area('Garantia',value=original['guarantee'],key=f'edit_client_guarantee_{pid}')
+        limit=a.number_input('Limite (R$)',min_value=0.0,value=float(original['credit_limit']) if original['credit_limit'] is not None else None,step=100.0,format='%.2f',key=prefix+'_limit')
+        income=b.number_input('Renda mensal (R$)',min_value=0.0,value=float(original['income']) if original['income'] is not None else None,step=100.0,format='%.2f',key=prefix+'_income')
+        workplace=st.text_input('Local de trabalho',value=original['workplace'],key=prefix+'_work')
+        guarantee=st.text_area('Garantia',value=original['guarantee'],key=prefix+'_guarantee')
         st.caption('OS CONTRATOS E ANEXOS CONTINUAM VINCULADOS. DOCUMENTOS JÁ ENVIADOS AO AUTENTIQUE NÃO SÃO ALTERADOS; NOVAS EMISSÕES USARÃO OS DADOS ATUALIZADOS.')
         a,b=st.columns(2)
-        save=a.form_submit_button('SALVAR ALTERAÇÕES')
-        cancel=b.form_submit_button('CANCELAR EDIÇÃO')
+        save=a.button('SALVAR ALTERAÇÕES',key=prefix+'_save',type='primary')
+        cancel=b.button('CANCELAR EDIÇÃO',key=prefix+'_cancel')
     if cancel:
+        for suffix in ('_cep_status','_cep_auto','_cep_confirmado'):
+            st.session_state.pop(prefix+suffix,None)
         st.session_state.pop('client_edit',None)
         st.rerun()
     if save:
-        values={'name':name,'tax':tax,'rg':rg,'address':address,'phone':phone,'email':email,'city':city,'qualification':qualification,
-                'credit_limit':limit,'income':income,'workplace':workplace,'guarantee':guarantee}
         try:
-            changed=save_client_edit(pid,original,values)
+            address,city,parts=preparar_edicao_endereco(original_row,dict(zip(ADDRESS_FIELDS,endereco_fields)))
+            values={'name':name,'tax':tax,'rg':rg,'address':address,'phone':phone,'email':email,'city':city,'qualification':qualification,
+                    'credit_limit':limit,'income':income,'workplace':workplace,'guarantee':guarantee}
+            changed=save_client_edit(pid,original_row,values,address_parts=parts)
         except ValueError as exc:
             st.error(str(exc))
         except psycopg.Error:
             st.error('NÃO FOI POSSÍVEL SALVAR. VERIFIQUE A CONEXÃO E TENTE NOVAMENTE.')
         else:
+            for suffix in ('_cep_status','_cep_auto','_cep_confirmado'):
+                st.session_state.pop(prefix+suffix,None)
             st.session_state.pop('client_edit',None)
             st.session_state['client_edit_notice']='CADASTRO ATUALIZADO COM SUCESSO!' if changed else 'NENHUMA ALTERAÇÃO NECESSÁRIA.'
             st.rerun()
@@ -2205,7 +2327,7 @@ def consultas_credito_page(ready, embedded=False):
 
 scpc_ready=preparar_scpc()
 from ontera_inter_ui import PAGE as INTER_PAGE, render as inter_page
-st.sidebar.title('Sistema • V3.8.1 WEB')
+st.sidebar.title('Sistema • V3.8.3 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas','Renegociações',SCPC_PAGE,INTER_PAGE]
 icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎','↔','⌕','＄']
@@ -2324,7 +2446,9 @@ elif page in ['Clientes','Credores']:
                     with db() as conn:
                         person_id=conn.execute('INSERT INTO people(kind,name,tax,rg,address,phone,email,city,qualification,credit_limit,income,workplace,guarantee) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id',(kind,name.upper(),tax,rg.upper(),address.upper(),phone,email,city.upper(),qual,limit,income,workplace.upper() if workplace else workplace,guarantee.upper() if guarantee else guarantee)).fetchone()['id']
                         if kind=='cliente':
-                            conn.execute("UPDATE people SET client_code=nextval('client_code_seq') WHERE id=%s",(person_id,))
+                            from psycopg.types.json import Jsonb
+                            parts=normalizar_campos_endereco(dict(zip(ADDRESS_FIELDS,endereco_fields)))
+                            conn.execute("UPDATE people SET client_code=nextval('client_code_seq'),address_parts=%s WHERE id=%s",(Jsonb(parts),person_id))
                         save_files(conn,person_id,files)
                     if kind=='cliente':
                         set_client_section('menu')
@@ -2372,7 +2496,12 @@ elif page in ['Clientes','Credores']:
             st.session_state.pop('client_edit',None)
     for person in people:
         with st.expander(f"{person['client_code']} — {person['name']} — {person['tax']}" if kind=='cliente' else f"{person['name']} — {person['tax']}",expanded=kind=='cliente' and section!='consult'):
-            st.write('**Endereço:**',person['address']); st.write('**Cidade / UF:**',person['city']); st.write('**RG:**',person['rg']); st.write('**Telefone:**',person['phone'] or 'Não informado'); st.write('**E-mail:**',person['email'] or 'Não informado')
+            if kind=='cliente':
+                if section!='edit' or (st.session_state.get('client_edit') or {}).get('id')!=person['id']:
+                    exibir_endereco_cliente(person)
+            else:
+                st.write('**Endereço:**',person['address']); st.write('**Cidade / UF:**',person['city'])
+            st.write('**RG:**',person['rg']); st.write('**Telefone:**',person['phone'] or 'Não informado'); st.write('**E-mail:**',person['email'] or 'Não informado')
             if kind=='cliente' and section=='consult':
                 st.write('**Tipo de pessoa:**',person.get('qualification') or 'Não informado')
                 st.write('**Limite:**','R$ '+money(person['credit_limit']) if person.get('credit_limit') is not None else 'Não informado')
