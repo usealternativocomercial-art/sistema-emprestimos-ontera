@@ -50,6 +50,26 @@ CREATE TABLE IF NOT EXISTS ontera_ip_events (
 CREATE INDEX IF NOT EXISTS ontera_ip_events_pending
 ON ontera_ip_events(next_attempt) WHERE state='PENDENTE';
 """
+# Keep the bank journal independent of contracts deleted in ONTERA.
+# The foreign keys remain in place for all live charges.
+ARCHIVE_SCHEMA = """
+ALTER TABLE ontera_ip_charges
+    ALTER COLUMN installment DROP NOT NULL,
+    ADD COLUMN deleted_at timestamptz,
+    ADD COLUMN deleted_loan integer,
+    ADD COLUMN deleted_installment bigint,
+    ADD COLUMN deleted_number integer,
+    ADD COLUMN deleted_client_id bigint,
+    ADD COLUMN deleted_payment_id bigint,
+    ADD COLUMN deleted_payment_reversed boolean,
+    ADD COLUMN deleted_state text,
+    ADD CONSTRAINT ontera_ip_archive_integrity CHECK (
+        (installment IS NOT NULL AND deleted_at IS NULL) OR
+        (installment IS NULL AND payment_id IS NULL AND deleted_at IS NOT NULL
+         AND deleted_loan IS NOT NULL AND deleted_installment IS NOT NULL
+         AND deleted_state IS NOT NULL)
+    );
+"""
 # Recomputed under an installment lock, using exactly the legacy balance formula.
 BALANCE_SQL = """
 SELECT i.id,i.loan,i.number,i.due,c.tax AS creditor_tax,
@@ -144,7 +164,10 @@ def extract_checkout_link(response):
     
 class Settings:
     def __init__(self, cfg):
-        self.enabled = str(cfg("INFINITEPAY_ENABLED")).lower().strip() == "true"
+        # V3.7.3: integration retired. Even a stale true secret cannot
+        # re-enable issuing links. Receiver readiness remains independent
+        # for reconciling already issued charges before service suspension.
+        self.enabled = False
         self.handle = str(cfg("INFINITEPAY_HANDLE") or "").strip().lstrip("$")
         self.key = str(cfg("INFINITEPAY_API_KEY") or "").strip()
         self.tax = digits(cfg("INFINITEPAY_CREDITOR_TAX"))
@@ -156,7 +179,7 @@ class Settings:
         return self.base + "/webhook/" + self.secret
     @property
     def can_issue(self):
-        return self.enabled and self.ready and bool(self.base)
+        return False  # Emission and link recovery disabled in V3.7.3.
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -190,7 +213,64 @@ def initialize(db):
     with db() as conn:
         conn.execute("SELECT pg_advisory_xact_lock(2707370)")
         conn.execute(SCHEMA)
+        migrate_archive(conn)
         conn.execute("INSERT INTO ontera_ip_installation(singleton,marker) VALUES(true,%s) ON CONFLICT DO NOTHING",(secrets.token_hex(32),))
+
+def has_charge_table(conn):
+    return conn.execute("SELECT to_regclass('ontera_ip_charges') IS NOT NULL AS ready").fetchone()["ready"]
+
+def migrate_archive(conn):
+    # Caller holds the schema advisory lock, in a separate transaction
+    # from the contract/financial row locks.
+    ready=conn.execute("""SELECT EXISTS(SELECT 1 FROM pg_attribute
+        WHERE attrelid=to_regclass('ontera_ip_charges')
+          AND attname='deleted_at' AND NOT attisdropped) AS ready""").fetchone()["ready"]
+    if not ready:
+        conn.execute(ARCHIVE_SCHEMA)
+
+def has_contract_charges(conn, loan):
+    return has_charge_table(conn) and bool(conn.execute("""SELECT 1
+        FROM ontera_ip_charges ch JOIN installments i ON i.id=ch.installment
+        WHERE i.loan=%s LIMIT 1""",(loan,)).fetchone())
+
+def delete_contract(db, loan, *, confirmed_ip=False):
+    # Prepare the migration BEFORE locking any contract, payment or charge.
+    # If migration fails, no financial data is deleted.
+    with db() as conn:
+        conn.execute("SELECT pg_advisory_xact_lock(2707370)")
+        if has_charge_table(conn):
+            migrate_archive(conn)
+    with db() as conn:
+        if not conn.execute("SELECT id FROM loans WHERE id=%s FOR UPDATE",(loan,)).fetchone():
+            raise IntegrationError("CONTRATO NÃO ENCONTRADO. ATUALIZE A CONSULTA.")
+        if conn.execute("SELECT new_loan FROM renegotiations WHERE source_loan=%s OR new_loan=%s LIMIT 1",(loan,loan)).fetchone():
+            raise IntegrationError("CONTRATO VINCULADO A RENEGOCIAÇÃO. EXCLUSÃO BLOQUEADA.")
+        sig=conn.execute("SELECT state FROM signature_requests WHERE loan=%s FOR UPDATE",(loan,)).fetchone()
+        if sig and sig["state"]=="ENVIANDO":
+            raise IntegrationError("AGUARDE A CONCLUSÃO DO ENVIO AO AUTENTIQUE ANTES DE EXCLUIR.")
+        # Same order as emission and payment worker: installments then charges.
+        conn.execute("SELECT id FROM installments WHERE loan=%s ORDER BY id FOR UPDATE",(loan,)).fetchall()
+        archived=0
+        if has_contract_charges(conn,loan):
+            if not confirmed_ip:
+                raise IntegrationError("HÁ COBRANÇAS ANTERIORES. CONFIRME O AVISO DE EXCLUSÃO E REPITA.")
+            # Keep all bank orders and events, including unknown/late payments.
+            # The old payment ID and reversal flag are informational snapshots,
+            # not references to financial records that will be removed.
+            archived=conn.execute("""UPDATE ontera_ip_charges ch SET
+                deleted_at=now(),deleted_loan=i.loan,deleted_installment=i.id,
+                deleted_number=i.number,deleted_client_id=l.client,
+                deleted_payment_id=ch.payment_id,
+                deleted_payment_reversed=(SELECT p.reversed FROM payments p WHERE p.id=ch.payment_id),
+                deleted_state=ch.state,
+                installment=NULL,payment_id=NULL,updated_at=now()
+                FROM installments i JOIN loans l ON l.id=i.loan
+                WHERE ch.installment=i.id AND i.loan=%s""",(loan,)).rowcount
+        conn.execute("DELETE FROM signature_requests WHERE loan=%s",(loan,))
+        conn.execute("DELETE FROM payments WHERE installment IN (SELECT id FROM installments WHERE loan=%s)",(loan,))
+        conn.execute("DELETE FROM installments WHERE loan=%s",(loan,))
+        conn.execute("DELETE FROM loans WHERE id=%s",(loan,))
+        return archived
 
 def verify_receiver(db, settings):
     if not settings.can_issue:
@@ -205,6 +285,8 @@ def verify_receiver(db, settings):
         return False
 
 def locked_balance(conn, installment):
+    if installment is None:
+        return None
     i=conn.execute("SELECT id FROM installments WHERE id=%s FOR UPDATE",(installment,)).fetchone()
     return conn.execute(BALANCE_SQL,(installment,installment)).fetchone() if i else None
 
@@ -247,8 +329,11 @@ def create_charge(db, settings, installment, expected_cents):
               WHERE order_nsu=%s AND state='EMISSAO'""",("EMISSÃO INCERTA. "+detail+" CONFERIR O PAINEL; NÃO REEMITIR.",order))
         raise IntegrationError("EMISSÃO NÃO CONFIRMADA. "+detail+" A RESERVA FOI MANTIDA PARA EVITAR DUPLICIDADE.") from None
     with db() as conn:
-        conn.execute("""UPDATE ontera_ip_charges SET url=%s,state=CASE WHEN state='EMISSAO' THEN 'ABERTA' ELSE state END,
-           updated_at=now() WHERE order_nsu=%s""",(url,order))
+        row=conn.execute("""UPDATE ontera_ip_charges SET url=%s,
+           state=CASE WHEN state='EMISSAO' AND installment IS NOT NULL THEN 'ABERTA' ELSE state END,
+           updated_at=now() WHERE order_nsu=%s RETURNING installment""",(url,order)).fetchone()
+    if not row or row["installment"] is None:
+        raise IntegrationError("O CONTRATO FOI EXCLUÍDO DURANTE A EMISSÃO. CONFIRA A COBRANÇA NO PAINEL; NÃO ENVIE O LINK.")
     return order
 
 def parse_event(body):
@@ -324,6 +409,15 @@ def process_one(db, settings):
             return True
         if decision=="AGUARDAR":
             decision="REVISAR"; message="PAGAMENTO NÃO CONFIRMADO APÓS TENTATIVAS. CONFIRA O PAINEL."
+        archived=charge["installment"] is None
+        if archived:
+            # Keep original charge state and history. The independently checked
+            # bank result stays in the event journal, never in local payments.
+            if decision=="APLICAR":
+                message="PIX CONFIRMADO PARA CONTRATO EXCLUÍDO. NÃO HOUVE BAIXA; CONCILIE OU DEVOLVA PELO PAINEL."
+            else:
+                message="CONTRATO EXCLUÍDO. "+message
+            decision="REVISAR"
         if decision=="APLICAR":
             if charge["payment_id"] and charge["transaction_nsu"]==ids[1]:
                 # Duplicate notification, even after a manual reversal. Never recreate.
@@ -346,7 +440,7 @@ def process_one(db, settings):
                         (r["id"],today_br(),Decimal(charge["amount_cents"])/100,"PIX INFINITEPAY | "+ids[0]+" | "+ids[1])).fetchone()
                     conn.execute("""UPDATE ontera_ip_charges SET state='PAGA',payment_id=%s,transaction_nsu=%s,
                         message='PIX CONFIRMADO E BAIXADO',updated_at=now() WHERE order_nsu=%s""",(payment["id"],ids[1],ids[0]))
-        if decision=="REVISAR":
+        if decision=="REVISAR" and not archived:
             conn.execute("""UPDATE ontera_ip_charges SET state=CASE WHEN payment_id IS NULL AND state<>'ENCERRADA' THEN 'REVISAR' ELSE state END,
               message=%s,updated_at=now() WHERE order_nsu=%s""",(message,ids[0]))
         method=bank.get("capture_method")
@@ -375,7 +469,7 @@ def recover_existing_link(db, settings, order, url, confirmed_reference):
             raise IntegrationError("COBRANÇA NÃO ENCONTRADA.")
         r=locked_balance(conn,selected["installment"])
         row=conn.execute("SELECT * FROM ontera_ip_charges WHERE order_nsu=%s FOR UPDATE",(order,)).fetchone()
-        if not row or row["state"]!="REVISAR" or row["url"] or row["payment_id"] or row["expires_at"]<=now():
+        if not row or row["installment"] is None or row["state"]!="REVISAR" or row["url"] or row["payment_id"] or row["expires_at"]<=now():
             raise IntegrationError("APENAS EMISSÃO INCERTA, SEM LINK, NÃO EXPIRADA E SEM BAIXA PODE SER RECUPERADA.")
         if not r or r["blocked"] or cents(r["balance"])!=row["amount_cents"] or row["handle"]!=settings.handle or row["creditor_tax"]!=settings.tax or digits(r["creditor_tax"])!=settings.tax:
             raise IntegrationError("SALDO, CREDOR OU RENEGOCIAÇÃO ALTERADOS. RECUPERAÇÃO BLOQUEADA.")
@@ -395,7 +489,7 @@ def close_unpaid_charge(db, order):
     # outside this function. Preserve all history and disallow late auto-posting.
     with db() as conn:
         row=conn.execute("SELECT * FROM ontera_ip_charges WHERE order_nsu=%s FOR UPDATE",(order,)).fetchone()
-        if not row or row["payment_id"] or row["state"]=="ENCERRADA" or row["expires_at"]>now():
+        if not row or row["installment"] is None or row["payment_id"] or row["state"]=="ENCERRADA" or row["expires_at"]>now():
             raise IntegrationError("SÓ COBRANÇAS EXPIRADAS E SEM BAIXA PODEM SER ENCERRADAS.")
         if conn.execute("SELECT 1 FROM ontera_ip_events WHERE order_nsu=%s LIMIT 1",(order,)).fetchone():
             raise IntegrationError("HÁ AVISO DE PAGAMENTO. CONFERIR MANUALMENTE; ENCERRAMENTO BLOQUEADO.")

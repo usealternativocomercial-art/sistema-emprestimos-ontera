@@ -1456,6 +1456,36 @@ def clear_client_search():
     for key in ('client_search_name','client_search_tax','client_search_code'):
         st.session_state[key]=''
 
+CLIENT_SECTIONS=(
+    ('register','CADASTRAR CLIENTE'),
+    ('consult','CONSULTAR CLIENTES'),
+    ('edit','EDITAR CADASTRO'),
+    ('attachments','DOCUMENTOS E ANEXOS'),
+    ('credit','CONSULTAS DE CRÉDITO'),
+    ('delete','EXCLUIR CLIENTE'),
+)
+
+def set_client_section(section='menu'):
+    if section not in ('menu',*(key for key,label in CLIENT_SECTIONS)):
+        section='menu'
+    previous=st.session_state.get('client_section','menu')
+    limpar_metadados_cadastro_cliente()
+    if previous=='register' or section=='register':
+        st.session_state.person_revision=st.session_state.get('person_revision',0)+1
+    st.session_state['client_section']=section
+    for key in ('client_new_open','client_edit','client_search_name','client_search_tax',
+                'client_search_code','client_action_selected','scpc_notice','scpc_latest_id'):
+        st.session_state.pop(key,None)
+    scpc_clear_search()
+
+def client_menu():
+    for offset in range(0,len(CLIENT_SECTIONS),2):
+        cols=st.columns(2)
+        for col,(section,label) in zip(cols,CLIENT_SECTIONS[offset:offset+2]):
+            if col.button(label,key='client_menu_'+section,use_container_width=True):
+                set_client_section(section)
+                st.rerun()
+
 def client_search_fields():
     with st.form('client_search_form'):
         st.markdown('**PESQUISAR CLIENTE**')
@@ -1877,14 +1907,16 @@ def scpc_show_result(person, entry):
 
 
 def abrir_scpc(person_id):
-    st.session_state.pop('client_edit',None)
-    st.session_state.pop('client_new_open',None)
-    limpar_metadados_cadastro_cliente()
+    if st.session_state.get('nav_page')=='Clientes':
+        set_client_section('credit')
+    else:
+        st.session_state.pop('client_edit',None)
+        st.session_state.pop('client_new_open',None)
+        limpar_metadados_cadastro_cliente()
+        scpc_clear_search()
+        st.session_state.nav_page=SCPC_PAGE
     st.session_state['scpc_prefill_id']=person_id
     st.session_state.pop('scpc_notice',None)
-    for key in ('scpc_name','scpc_tax','scpc_code','scpc_selected'):
-        st.session_state.pop(key,None)
-    st.session_state.nav_page=SCPC_PAGE
     st.rerun()
 
 
@@ -1893,8 +1925,9 @@ def scpc_clear_search():
         st.session_state.pop(key,None)
 
 
-def consultas_credito_page(ready):
-    st.title('CONSULTAS DE CRÉDITO')
+def consultas_credito_page(ready, embedded=False):
+    if embedded: st.subheader('CONSULTAS DE CRÉDITO')
+    else: st.title('CONSULTAS DE CRÉDITO')
     st.caption('BOA VISTA / SCPC • SOMENTE CPF • HISTÓRICO RESTRITO')
     if not ready:
         st.error('NÃO FOI POSSÍVEL INICIALIZAR O HISTÓRICO SCPC. VERIFIQUE AS PERMISSÕES DO BANCO E O PRAZO DE RETENÇÃO.')
@@ -2016,164 +2049,17 @@ def consultas_credito_page(ready):
 
 
 
-def infinitepay_page():
-    import ontera_infinitepay as ip
-    from urllib.parse import urlencode
-    st.title('COBRANÇAS PIX — INFINITEPAY')
-    st.warning('PAGAMENTO EXCLUSIVAMENTE VIA PIX. O CHECKOUT DA INFINITEPAY NÃO PERMITE DESATIVAR A OPÇÃO DE CARTÃO. CASO HAJA PAGAMENTO POR CARTÃO, NÃO HAVERÁ BAIXA AUTOMÁTICA.')
-    st.caption('COBRANÇAS INDIVIDUAIS DO SALDO ATUAL, COM VALIDADE DE 24 HORAS. AS BAIXAS PIX CONFIRMADAS APARECEM NO FINANCEIRO E CONTROLE DE CAIXA.')
-    cfg=ip.Settings(config)
-    try:
-        ip.initialize(db)
-    except Exception:
-        st.error('NÃO FOI POSSÍVEL INICIALIZAR AS COBRANÇAS. VERIFIQUE AS PERMISSÕES DO BANCO. OS DEMAIS MÓDULOS CONTINUAM DISPONÍVEIS.')
-        return
-    if not cfg.can_issue:
-        st.info('EMISSÃO DESATIVADA. CONFIGURE A CONTA E O RECEPTOR WEBHOOK. HABILITE SOMENTE APÓS A CONFIRMAÇÃO DA INFINITEPAY SOBRE O USO DO CHECKOUT PARA ESTA FINALIDADE.')
-    elif st.button('TESTAR CONEXÃO COM O RECEPTOR',key='ip_health'):
-        with st.spinner('VERIFICANDO SERVIÇO...'):
-            try:
-                ok=ip.verify_receiver(db,cfg)
-            except Exception:
-                ok=False
-        if ok: st.success('RECEPTOR DISPONÍVEL, BANCO E CONTA CONFIGURADOS CORRETAMENTE. A CHAVE DA API AINDA SERÁ VALIDADA NA PRIMEIRA EMISSÃO.')
-        else: st.error('RECEPTOR INDISPONÍVEL OU CONFIGURAÇÕES DIVERGENTES. CONFIRA O SERVIÇO NO RENDER.')
-    if st.session_state.pop('ip_notice',False):
-        st.success('LINK GERADO. CONSULTE O HISTÓRICO ABAIXO PARA ENVIÁ-LO AO CLIENTE.')
-    st.subheader('EMITIR COBRANÇA')
-    debtor=select_debtor('ip')
-    if debtor:
-        data=query(VIEW+" WHERE l.client=%s AND NOT EXISTS(SELECT 1 FROM renegotiations rr WHERE rr.source_loan=l.id AND rr.state<>'CANCELADA') ORDER BY i.due,i.id",(debtor['id'],))
-        # Same merchant must receive the money; never route another creditor's debts.
-        credores={x['id']:ip.digits(x['tax']) for x in query("SELECT id,tax FROM people WHERE kind='credor'")}
-        loan_creditors={x['id']:x['creditor'] for x in query("SELECT id,creditor FROM loans WHERE client=%s",(debtor['id'],))}
-        existing={x['installment'] for x in query("SELECT ip.installment FROM ontera_ip_charges ip JOIN installments i ON i.id=ip.installment JOIN loans l ON l.id=i.loan WHERE l.client=%s AND ip.state<>'ENCERRADA'",(debtor['id'],))}
-        eligible=[x for x in data if x['saldo']>=Decimal('1') and not x.get('renegotiated') and x['id'] not in existing and cfg.tax and credores.get(loan_creditors.get(x['loan']))==cfg.tax]
-        if eligible:
-            r=st.selectbox('PARCELA PARA COBRANÇA',eligible,format_func=lambda x:f"{x['loan']} / {x['number']} — {x['due'].strftime('%d/%m/%Y')} — R$ {money(x['saldo'])}",key='ip_installment')
-            a,b=st.columns(2)
-            a.metric('SALDO A COBRAR','R$ '+money(r['saldo']))
-            b.metric('VENCIMENTO DA PARCELA',r['due'].strftime('%d/%m/%Y'))
-            st.caption('NÃO INCLUI ENCARGOS ADICIONAIS NEM DESCONTOS. O LINK PERMITE UM ÚNICO PAGAMENTO.')
-            confirm=st.checkbox('CONFIRMO O CREDOR, O VALOR E A ORIENTAÇÃO AO CLIENTE PARA PAGAR SOMENTE VIA PIX.',key='ip_confirm_'+str(r['id'])+'_'+str(ip.cents(r['saldo'])))
-            if st.button('GERAR COBRANÇA PIX',key='ip_issue',disabled=not(cfg.can_issue and confirm)):
-                try:
-                    with st.spinner('EMITINDO COBRANÇA...'):
-                        ip.create_charge(db,cfg,r['id'],ip.cents(r['saldo']))
-                except ip.IntegrationError as exc:
-                    st.error(str(exc))
-                except Exception:
-                    st.error('EMISSÃO NÃO CONFIRMADA. CONSULTE O HISTÓRICO E O PAINEL INFINITEPAY ANTES DE REPETIR.')
-                else:
-                    st.session_state['ip_notice']=True
-                    st.rerun()
-        else:
-            st.info('NENHUMA PARCELA ELEGÍVEL. O SALDO DEVE SER DE PELO MENOS R$ 1,00, O CREDOR DEVE CORRESPONDER À CONTA CONFIGURADA E NÃO PODE HAVER COBRANÇA OU RENEGOCIAÇÃO ATIVA/PENDENTE.')
-    st.divider()
-    st.subheader('HISTÓRICO DE COBRANÇAS')
-    st.button('ATUALIZAR HISTÓRICO',key='ip_refresh')
-    situations=['TODAS','ABERTA','EMISSAO','PAGA','REVISAR','ENCERRADA']
-    situation=st.selectbox('SITUAÇÃO',situations,key='ip_history_filter')
-    clauses=[]; args=[]
-    if debtor:
-        clauses.append('l.client=%s');args.append(debtor['id'])
-    if situation!='TODAS':
-        clauses.append('ch.state=%s');args.append(situation)
-    filters=(' WHERE '+' AND '.join(clauses)) if clauses else ''
-    records=query("""SELECT ch.*,i.loan,i.number,i.due,p.name AS cliente, pay.reversed
-        FROM ontera_ip_charges ch JOIN installments i ON i.id=ch.installment JOIN loans l ON l.id=i.loan
-        JOIN people p ON p.id=l.client LEFT JOIN payments pay ON pay.id=ch.payment_id"""+filters+" ORDER BY ch.created_at DESC LIMIT 100",tuple(args))
-    if not records:
-        st.info('NENHUMA COBRANÇA ENCONTRADA.')
-        return
-    labels={'EMISSAO':'EMISSÃO EM ANDAMENTO/INCERTA','ABERTA':'AGUARDANDO PAGAMENTO','PAGA':'PIX BAIXADO','REVISAR':'CONFERÊNCIA MANUAL','ENCERRADA':'ENCERRADA SEM PAGAMENTO'}
-    st.caption('ATÉ 100 COBRANÇAS MAIS RECENTES. FILTRE PELO CLIENTE E PELA SITUAÇÃO.')
-    all_events=query('SELECT * FROM ontera_ip_events WHERE order_nsu=ANY(%s) ORDER BY received_at DESC',([ch['order_nsu'] for ch in records],))
-    events_by_order={}
-    for event in all_events:
-        events_by_order.setdefault(event['order_nsu'],[]).append(event)
-    for ch in records:
-        order=ch['order_nsu']
-        state=labels[ch['state']]
-        expired=ch['expires_at']<=ip.now()
-        if ch['state']=='ABERTA' and expired: state='EXPIRADA — CONFERIR NO PAINEL'
-        if ch.get('reversed'): state='PIX REGISTRADO — ESTORNADO NA ONTERA'
-        with st.expander(f"{ch['loan']} / {ch['number']} — {ch['cliente'].upper()} — R$ {money(Decimal(ch['amount_cents'])/100)} — {state}"):
-            st.write('REFERÊNCIA:',order)
-            st.write('CRIADA EM:',ch['created_at'].astimezone(ZoneInfo('America/Sao_Paulo')).strftime('%d/%m/%Y %H:%M'))
-            st.write('VALIDADE:',ch['expires_at'].astimezone(ZoneInfo('America/Sao_Paulo')).strftime('%d/%m/%Y %H:%M'))
-            if ch.get('message'): st.info(ch['message'])
-            if ch.get('payment_id'): st.success(f"REGISTRO FINANCEIRO Nº {ch['payment_id']} — {'ESTORNADO' if ch.get('reversed') else 'ATIVO'}")
-            if ch['state']=='ABERTA' and not expired and ch.get('url') and ip.checkout_url(ch['url']):
-                st.code(ch['url'],language=None)
-                text=f"ONTERA — Contrato {ch['loan']}, parcela {ch['number']}. Valor: R$ {money(Decimal(ch['amount_cents'])/100)}. PAGUE EXCLUSIVAMENTE VIA PIX. NÃO UTILIZE CARTÃO DE CRÉDITO. Link válido até {ch['expires_at'].astimezone(ZoneInfo('America/Sao_Paulo')).strftime('%d/%m/%Y %H:%M')}: {ch['url']}"
-                a,b=st.columns(2)
-                a.link_button('ABRIR LINK',ch['url'],use_container_width=True)
-                b.link_button('COMPARTILHAR NO WHATSAPP','https://wa.me/?'+urlencode({'text':text}),use_container_width=True)
-            events=events_by_order.get(order,[])
-            for event in events:
-                st.caption(f"TRANSAÇÃO: {event['transaction_nsu']} | {event['state']} | {event.get('capture_method') or 'SEM CONFIRMAÇÃO'}")
-                if event.get('message'):
-                    if event['state']=='REVISAR': st.warning(event['message'])
-                    else: st.caption(event['message'])
-            if ch['state']=='REVISAR' and not ch.get('url') and not expired and not events and not ch.get('payment_id'):
-                with st.container(border=True):
-                    st.warning('EMISSÃO INCERTA: NÃO GERE OUTRO LINK. SOLICITE À INFINITEPAY A CONFIRMAÇÃO DO LINK ORIGINAL DESTA REFERÊNCIA, VALOR, CONTA E VALIDADE. A API NÃO POSSUI CONSULTA DE LINK APENAS PELA REFERÊNCIA.')
-                    st.code(order,language=None)
-                    st.caption('UTILIZE ESTA OPÇÃO SOMENTE QUANDO O SUPORTE DA INFINITEPAY CONFIRMAR O LINK ORIGINAL, A MESMA REFERÊNCIA, O WEBHOOK CONFIGURADO E QUE A COBRANÇA CONTINUA VÁLIDA, SEM PAGAMENTO.')
-                    recovered_url=st.text_input('LINK ORIGINAL CONFIRMADO PELA INFINITEPAY',key='ip_rec_url_'+order)
-                    recovered_ref=st.text_input('REPITA A REFERÊNCIA DA COBRANÇA CONFIRMADA',key='ip_rec_ref_'+order)
-                    confirmed=st.checkbox('O SUPORTE CONFIRMOU A REFERÊNCIA, O CREDOR, O VALOR, A VALIDADE, O WEBHOOK E A AUSÊNCIA DE PAGAMENTO.',key='ip_rec_ok_'+order)
-                    if st.button('RECUPERAR LINK EXISTENTE — SEM NOVA EMISSÃO',key='ip_rec_'+order,disabled=not(cfg.can_issue and confirmed and recovered_url.strip() and recovered_ref.strip())):
-                        try:
-                            ip.recover_existing_link(db,cfg,order,recovered_url.strip(),recovered_ref.strip())
-                        except ip.IntegrationError as exc:
-                            st.warning(str(exc))
-                        except Exception:
-                            st.error('RECUPERAÇÃO NÃO CONFIRMADA. CONSULTE O HISTÓRICO.')
-                        else:
-                            st.rerun()
-            if not ch.get('payment_id') and ch['state']!='ENCERRADA':
-                with st.container(border=True):
-                    st.caption('SE O AVISO DO BANCO NÃO CHEGOU, INFORME O TRANSACTION NSU E O SLUG DA FATURA OBTIDOS NO COMPROVANTE/RETORNO DA INFINITEPAY. A CONSULTA NÃO CONFIRMA ESTORNOS.')
-                    a,b=st.columns(2)
-                    tx=a.text_input('TRANSACTION NSU',key='ip_tx_'+order)
-                    slug=b.text_input('SLUG DA FATURA',key='ip_slug_'+order)
-                    if st.button('SOLICITAR CONFERÊNCIA DO PAGAMENTO',key='ip_check_'+order,disabled=not(cfg.ready and tx.strip() and slug.strip())):
-                        try:
-                            ip.enqueue_event(db,{'order_nsu':order,'transaction_nsu':tx.strip(),'slug':slug.strip()},retry=True)
-                            st.success('CONFERÊNCIA SOLICITADA. ATUALIZE O HISTÓRICO APÓS O RECEPTOR PROCESSAR.')
-                        except ip.IntegrationError as exc:
-                            st.warning(str(exc))
-                        except Exception:
-                            st.error('NÃO FOI POSSÍVEL SOLICITAR A CONFERÊNCIA.')
-                if expired and not events:
-                    if st.checkbox('CONFIRMEI NO PAINEL QUE O LINK EXPIROU E NÃO HOUVE PAGAMENTO NEM TRANSAÇÃO PENDENTE.',key='ip_close_ok_'+order):
-                        if st.button('ENCERRAR COBRANÇA SEM PAGAMENTO',key='ip_close_'+order):
-                            try:
-                                ip.close_unpaid_charge(db,order)
-                            except ip.IntegrationError as exc:
-                                st.warning(str(exc))
-                            except Exception:
-                                st.error('ENCERRAMENTO NÃO CONFIRMADO.')
-                            else: st.rerun()
-    st.caption('DEVOLUÇÕES PIX E CANCELAMENTOS DEVEM SER CONFERIDOS NO PAINEL DA INFINITEPAY E TRATADOS MANUALMENTE NO FINANCEIRO. NÃO REEMITA LINK SEM CONFERIR RECEBIMENTOS ANTERIORES.')
-
-
 scpc_ready=preparar_scpc()
-st.sidebar.title('Sistema • V3.7.1 WEB')
+st.sidebar.title('Sistema • V3.7.4 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
-pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas','Renegociações',SCPC_PAGE,'Cobranças PIX']
-icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎','↔','⌕','＄']
-if 'nav_page' not in st.session_state: st.session_state.nav_page=pages[0]
+pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas','Renegociações',SCPC_PAGE]
+icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎','↔','⌕']
+if st.session_state.get('nav_page') not in pages: st.session_state.nav_page=pages[0]
 for label,icon in zip(pages,icons):
     if st.sidebar.button(icon+'  '+label.upper(),key='nav_'+label,type='primary' if st.session_state.nav_page==label else 'secondary',use_container_width=True):
         
-        # Entering the module always returns to the customer list.
-        limpar_metadados_cadastro_cliente()
-        st.session_state.pop('client_new_open',None)
-        if label!='Clientes':
-            st.session_state.pop('client_edit',None)
+        # Abrir CLIENTES pela barra lateral sempre retorna ao menu inicial.
+        set_client_section('menu')
         if label=='Empréstimos':
             st.session_state['loan_reset_pending']=True
             st.session_state.pop('contract_saved',None)
@@ -2191,12 +2077,21 @@ elif page in ['Clientes','Credores']:
     if st.session_state.pop('person_saved',False): st.success('Cadastro salvo com sucesso!')
     notice=st.session_state.pop('client_edit_notice',None)
     if notice: st.success(notice)
-    if kind=='cliente' and not st.session_state.get('client_new_open',False):
-        if st.button('NOVO CADASTRO',key='open_new_client',type='primary'):
-            st.session_state['client_new_open']=True
-            st.session_state.person_revision=st.session_state.get('person_revision',0)+1
+    section='all'
+    if kind=='cliente':
+        section=st.session_state.get('client_section','menu')
+        if section not in dict(CLIENT_SECTIONS):
+            client_menu()
+            st.stop()
+        if st.button('← VOLTAR AO MENU',key='client_back_to_menu'):
+            set_client_section('menu')
             st.rerun()
-    if kind!='cliente' or st.session_state.get('client_new_open',False):
+        if section=='credit':
+            consultas_credito_page(scpc_ready,embedded=True)
+            st.stop()
+        if section!='register':
+            st.subheader(dict(CLIENT_SECTIONS)[section])
+    if kind!='cliente' or section=='register':
         revision=str(st.session_state.get('person_revision',0))
         prefix='new_client_'+revision
         # O cadastro de clientes usa widgets fora de st.form para permitir
@@ -2251,9 +2146,7 @@ elif page in ['Clientes','Credores']:
                 cancel_new=False
                 save_scpc=False
             if cancel_new:
-                limpar_metadados_cadastro_cliente()
-                st.session_state.pop('client_new_open',None)
-                st.session_state.person_revision=st.session_state.get('person_revision',0)+1
+                set_client_section('menu')
                 st.rerun()
             if save_new:
                 if save_scpc:
@@ -2272,15 +2165,23 @@ elif page in ['Clientes','Credores']:
                             conn.execute("UPDATE people SET client_code=nextval('client_code_seq') WHERE id=%s",(person_id,))
                         save_files(conn,person_id,files)
                     if kind=='cliente':
-                        limpar_metadados_cadastro_cliente()
-                        st.session_state.pop('client_new_open',None)
-                    st.session_state.person_revision=st.session_state.get('person_revision',0)+1
+                        set_client_section('menu')
+                    else:
+                        st.session_state.person_revision=st.session_state.get('person_revision',0)+1
+                    st.session_state.person_saved=True
                     if save_scpc:
                         abrir_scpc(person_id)
-                    st.session_state.person_saved=True; st.rerun()
-    st.subheader('Cadastros existentes')
+                    st.rerun()
+    if kind=='cliente' and section=='register':
+        st.stop()
+    if kind!='cliente':
+        st.subheader('Cadastros existentes')
     if kind=='cliente':
         client_filters=client_search_fields()
+        if section!='consult' and not any(str(v or '').strip() for v in client_filters):
+            st.info('INFORME O NOME COMPLETO OU PARCIAL, CPF/CNPJ OU CÓDIGO DO CLIENTE.')
+            st.session_state.pop('client_edit',None)
+            st.stop()
     people=query('SELECT * FROM people WHERE kind=%s ORDER BY name',(kind,))
     if kind=='cliente':
         try:
@@ -2295,10 +2196,28 @@ elif page in ['Clientes','Credores']:
         active=st.session_state.get('client_edit') or {}
         if active and not any(p['id']==active.get('id') for p in people):
             st.session_state.pop('client_edit',None)
+    # Consulta permanece como listagem; ações mostram apenas um cliente por vez.
+    if kind=='cliente' and section!='consult' and len(people)>1:
+        options={person['id']:person for person in people}
+        selected=st.selectbox('SELECIONAR CLIENTE',list(options),index=None,
+                              format_func=lambda pid:f"{options[pid]['client_code']} — {options[pid]['name']} — {options[pid]['tax']}",
+                              key='client_action_selected')
+        if selected not in options:
+            st.session_state.pop('client_edit',None)
+            st.stop()
+        people=[options[selected]]
+        if (st.session_state.get('client_edit') or {}).get('id')!=selected:
+            st.session_state.pop('client_edit',None)
     for person in people:
-        with st.expander(f"{person['client_code']} — {person['name']} — {person['tax']}" if kind=='cliente' else f"{person['name']} — {person['tax']}"):
+        with st.expander(f"{person['client_code']} — {person['name']} — {person['tax']}" if kind=='cliente' else f"{person['name']} — {person['tax']}",expanded=kind=='cliente' and section!='consult'):
             st.write('**Endereço:**',person['address']); st.write('**Cidade / UF:**',person['city']); st.write('**RG:**',person['rg']); st.write('**Telefone:**',person['phone'] or 'Não informado'); st.write('**E-mail:**',person['email'] or 'Não informado')
-            if kind=='cliente':
+            if kind=='cliente' and section=='consult':
+                st.write('**Tipo de pessoa:**',person.get('qualification') or 'Não informado')
+                st.write('**Limite:**','R$ '+money(person['credit_limit']) if person.get('credit_limit') is not None else 'Não informado')
+                st.write('**Renda mensal:**','R$ '+money(person['income']) if person.get('income') is not None else 'Não informado')
+                st.write('**Local de trabalho:**',person.get('workplace') or 'Não informado')
+                st.write('**Garantia:**',person.get('guarantee') or 'Não informado')
+            if kind=='cliente' and section=='edit':
                 active=st.session_state.get('client_edit') or {}
                 if active.get('id')==person['id']:
                     client_edit_form(person,active['original'])
@@ -2312,10 +2231,7 @@ elif page in ['Clientes','Credores']:
                         work=st.text_input('Local de trabalho',value=person['workplace'] or ''); guar=st.text_area('Garantia',value=person['guarantee'] or '')
                         if st.form_submit_button('Atualizar informações financeiras'):
                             query('UPDATE people SET credit_limit=%s,income=%s,workplace=%s,guarantee=%s WHERE id=%s',(lim,inc,work.upper(),guar.upper(),person['id'])); st.session_state.person_saved=True; st.rerun()
-                if person.get('qualification')=='pessoa física':
-                    if st.button('CONSULTA SCPC',key=f"scpc_client_{person['id']}",disabled=not scpc_ready,
-                                 help='ABRIR CONSULTAS DE CRÉDITO DESTE CLIENTE.'):
-                        abrir_scpc(person['id'])
+            if kind=='cliente' and section=='attachments':
                 attachments=query('SELECT id,category,filename,mime FROM client_attachments WHERE person=%s ORDER BY id',(person['id'],))
                 st.markdown('**DOCUMENTOS E SELFIES**')
                 for att in attachments:
@@ -2334,6 +2250,7 @@ elif page in ['Clientes','Credores']:
                         except ValueError as e: st.error(str(e)); st.stop()
                         with db() as conn: save_files(conn,person['id'],extra)
                         st.session_state.attachment_rev=st.session_state.get('attachment_rev',0)+1; st.rerun()
+            if kind=='cliente' and section=='delete':
                 if st.checkbox('CONFIRMO A EXCLUSÃO DEFINITIVA DO CLIENTE E DOS ANEXOS',key=f"confirm_person_{person['id']}"):
                     if st.button('EXCLUIR CLIENTE',key=f"delete_person_{person['id']}"):
                         with db() as conn:
@@ -2342,6 +2259,7 @@ elif page in ['Clientes','Credores']:
                                 st.error('EXISTEM CONTRATOS VINCULADOS. EXCLUA-OS PRIMEIRO.'); st.stop()
                             conn.execute('DELETE FROM client_attachments WHERE person=%s',(person['id'],))
                             conn.execute("DELETE FROM people WHERE id=%s AND kind='cliente'",(person['id'],))
+                        st.session_state['client_edit_notice']='CLIENTE EXCLUÍDO COM SUCESSO!'
                         st.rerun()
 elif page==SCPC_PAGE:
     consultas_credito_page(scpc_ready)
@@ -2466,25 +2384,20 @@ elif page=='Consultar contratos':
                 st.caption('CONTRATOS VINCULADOS A RENEGOCIAÇÃO NÃO PODEM SER EXCLUÍDOS. CONSULTE O HISTÓRICO NO MÓDULO RENEGOCIAÇÕES.')
                 continue
             st.warning('A EXCLUSÃO REMOVE DEFINITIVAMENTE OS REGISTROS LOCAIS DO CONTRATO, INCLUSIVE PAGAMENTOS, ESTORNOS E ASSINATURAS. NÃO CANCELA DOCUMENTOS NO AUTENTIQUE. PRESERVE OS REGISTROS DE GUARDA OBRIGATÓRIA.')
+            import ontera_infinitepay as ip
+            with db() as conn:
+                has_ip=ip.has_contract_charges(conn,selected)
+            confirmed_ip=False
+            if has_ip:
+                st.warning('EXISTEM COBRANÇAS ANTERIORES VINCULADAS. O CONTRATO E AS BAIXAS LOCAIS SERÃO EXCLUÍDOS; AS REFERÊNCIAS BANCÁRIAS FICARÃO PRESERVADAS NO HISTÓRICO TÉCNICO. A EXCLUSÃO NÃO CANCELA LINKS NEM DEVOLVE VALORES. CONFIRA COBRANÇAS E PAGAMENTOS ANTES DE EXCLUIR.')
+                confirmed_ip=st.checkbox('ESTOU CIENTE — EXCLUIR MESMO COM COBRANÇAS ANTERIORES',key=f'confirm_loan_ip_{selected}')
             if st.checkbox('CONFIRMO A EXCLUSÃO DEFINITIVA',key=f'confirm_loan_{selected}'):
-                if st.button('EXCLUIR CONTRATO',key=f'delete_loan_{selected}'):
+                if st.button('EXCLUIR CONTRATO',key=f'delete_loan_{selected}',disabled=has_ip and not confirmed_ip):
                     try:
                         with st.spinner('⌛ EXCLUINDO CONTRATO...'):
-                            with db() as conn:
-                                conn.execute('SELECT id FROM loans WHERE id=%s FOR UPDATE',(selected,))
-                                if conn.execute('SELECT new_loan FROM renegotiations WHERE source_loan=%s OR new_loan=%s LIMIT 1',(selected,selected)).fetchone():
-                                    st.error('CONTRATO VINCULADO A RENEGOCIAÇÃO. EXCLUSÃO BLOQUEADA.'); st.stop()
-                                if conn.execute("SELECT to_regclass('ontera_ip_charges') IS NOT NULL AS ready").fetchone()['ready']:
-                                    if conn.execute("SELECT 1 FROM ontera_ip_charges ch JOIN installments i ON i.id=ch.installment WHERE i.loan=%s LIMIT 1",(selected,)).fetchone():
-                                        st.error('CONTRATO COM HISTÓRICO DE COBRANÇAS INFINITEPAY. EXCLUSÃO BLOQUEADA PARA PRESERVAR A CONCILIAÇÃO.'); st.stop()
-                                sig=conn.execute('SELECT state FROM signature_requests WHERE loan=%s FOR UPDATE',(selected,)).fetchone()
-                                if sig and sig['state']=='ENVIANDO':
-                                    st.warning('AGUARDE A CONCLUSÃO DO ENVIO AO AUTENTIQUE ANTES DE EXCLUIR.'); st.stop()
-                                conn.execute('SELECT id FROM installments WHERE loan=%s ORDER BY id FOR UPDATE',(selected,))
-                                conn.execute('DELETE FROM signature_requests WHERE loan=%s',(selected,))
-                                conn.execute('DELETE FROM payments WHERE installment IN (SELECT id FROM installments WHERE loan=%s)',(selected,))
-                                conn.execute('DELETE FROM installments WHERE loan=%s',(selected,))
-                                conn.execute('DELETE FROM loans WHERE id=%s',(selected,))
+                            ip.delete_contract(db,selected,confirmed_ip=confirmed_ip)
+                    except ip.IntegrationError as exc:
+                        st.error(str(exc)); st.stop()
                     except Exception:
                         st.error('NÃO FOI POSSÍVEL EXCLUIR O CONTRATO. A OPERAÇÃO NÃO FOI CONFIRMADA.'); st.stop()
                     if st.session_state.get('contract_saved')==selected: st.session_state.pop('contract_saved',None)
@@ -2495,23 +2408,15 @@ elif page=='Renegociações':
     renegotiations_page()
 elif page=='Assinaturas':
     signatures_page()
-elif page=='Cobranças PIX':
-    infinitepay_page()
 elif page=='Financeiro':
     st.title(page)
     debtor=select_debtor('finance')
     if debtor is None: st.stop()
-    if st.button('COBRANÇAS PIX — INFINITEPAY',key='ip_open_from_finance'):
-        reset_debtor_selection('ip')
-        st.session_state['ip_debtor_name']=''
-        st.session_state['ip_debtor_tax']=debtor['tax']
-        st.session_state.nav_page='Cobranças PIX'
-        st.rerun()
     # Older Classic/Mobile releases can still accept manual payments. Never
     # treat a provider link as proof of payment; warn on open charges in WEB.
     if query("SELECT to_regclass('ontera_ip_charges') IS NOT NULL AS ready")[0]['ready']:
         if query("SELECT 1 FROM ontera_ip_charges ch JOIN installments i ON i.id=ch.installment JOIN loans l ON l.id=i.loan WHERE l.client=%s AND ch.state IN ('EMISSAO','ABERTA','REVISAR') LIMIT 1",(debtor['id'],)):
-            st.warning('EXISTE COBRANÇA INFINITEPAY EM ABERTO OU EM CONFERÊNCIA. ANTES DE REGISTRAR BAIXA MANUAL OU RENEGOCIAR, CONFIRA O LINK E OS RECEBIMENTOS NO PAINEL PARA EVITAR DUPLICIDADE.')
+            st.warning('HÁ COBRANÇAS ANTERIORES EM ABERTO OU SEM CONCILIAÇÃO. CONFIRA SE HOUVE RECEBIMENTO ANTES DE EFETUAR UMA BAIXA MANUAL OU RENEGOCIAR.')
     data=query(VIEW+" WHERE l.client=%s ORDER BY i.due,i.id",(debtor['id'],))
     pending=[x for x in data if x['saldo']>0]
     st.metric('SALDO EM ABERTO','R$ '+money(sum(x['saldo'] for x in pending)))
