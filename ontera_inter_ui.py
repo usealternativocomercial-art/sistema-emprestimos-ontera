@@ -75,9 +75,9 @@ def render(db,query,config,select_debtor,view,read_client_address):
     st.title('COBRANÇAS — BANCO INTER')
     st.caption('BOLETO E PIX NA MESMA COBRANÇA • UMA COBRANÇA POR PARCELA • BAIXA SOMENTE APÓS CONFIRMAÇÃO DO BANCO')
     try:
-        if not st.session_state.get('_inter_schema_ready_387'):
+        if not st.session_state.get('_inter_schema_ready_3813'):
             inter.initialize(db)
-            st.session_state['_inter_schema_ready_387']=True
+            st.session_state['_inter_schema_ready_3813']=True
     except Exception:
         st.error('NÃO FOI POSSÍVEL PREPARAR AS TABELAS INTER. CONFIRA AS PERMISSÕES DO BANCO.')
         return
@@ -149,7 +149,7 @@ def render(db,query,config,select_debtor,view,read_client_address):
     rows=open_by_loan[lid]
     # Keep bank history in the database, but never include settled
     # installments in the operational issuance list/history below.
-    charges=query('SELECT ref,installment,number,loan,creditor_tax,creditor_id,creditor_name,receiver_tax,account,payer_tax,amount,due,state,remote_id,pix_code,payment_id,paid_amount,paid_date,paid_method,message,checked_at,created_at,late_penalty_pct,late_mora_pct,late_window_days,pdf IS NOT NULL AS has_pdf FROM ontera_inter_charges WHERE loan=%s AND installment=ANY(%s) ORDER BY number,created_at DESC',(lid,[r['id'] for r in rows]))
+    charges=query('SELECT ref,installment,number,loan,creditor_tax,creditor_id,creditor_name,receiver_tax,account,payer_tax,amount,due,state,remote_id,pix_code,payment_id,paid_amount,paid_date,paid_method,message,checked_at,created_at,late_penalty_pct,late_mora_pct,late_window_days,edit_pending,edit_revision,pdf IS NOT NULL AS has_pdf FROM ontera_inter_charges WHERE loan=%s AND installment=ANY(%s) ORDER BY number,created_at DESC',(lid,[r['id'] for r in rows]))
     latest={}
     for ch in charges: latest.setdefault(ch['installment'],ch)
     valid=[]
@@ -169,7 +169,7 @@ def render(db,query,config,select_debtor,view,read_client_address):
             a,b,c=st.columns([2,2,2])
             a.write(f"**PARCELA {r['number']} • {r['due'].strftime('%d/%m/%Y')}**")
             b.write('**SALDO: '+formatted(r['saldo'])+'**')
-            c.write(LABELS[ch['state']] if ch else 'SEM BOLEPIX')
+            c.write(('EDIÇÃO PENDENTE' if ch.get('edit_pending') else LABELS[ch['state']]) if ch else 'SEM BOLEPIX')
             if ch and ch['state'] not in ('CANCELADO','EXPIRADO','FALHA_EMISSAO'):
                 show_charge(db,config,s,configured,ch,debtor=debtor,creditor=creditor)
             elif r['saldo']>=Decimal('2.50') and r['due']>=inter.today() and not r.get('renegotiated'):
@@ -279,7 +279,7 @@ def show_invoice(db,s,ch,debtor,creditor):
     identity=(ref,str(ch['remote_id']),ch['creditor_tax'],inter.digits(debtor.get('tax')),
               ch['account'],ch['amount'],ch['due'],ch['loan'],ch['number'],
               creditor.get('id'),inter.digits(creditor.get('tax')),ch.get('receiver_tax'),
-              ch.get('late_penalty_pct'),ch.get('late_mora_pct'),ch.get('late_window_days'))
+              ch.get('late_penalty_pct'),ch.get('late_mora_pct'),ch.get('late_window_days'),ch.get('edit_revision'))
     filename=f"fatura_ontera_{ch['loan']}_{ch['number']}.pdf"
     requested=st.button('GERAR E BAIXAR FATURA MINIMALISTA PDF',key='inter_invoice_'+ref,type='primary')
     if requested:
@@ -320,8 +320,8 @@ def show_invoice(db,s,ch,debtor,creditor):
         try:
             current=inter.read_charge(db,ref)
             keys=('remote_id','creditor_tax','receiver_tax','creditor_id','payer_tax','account',
-                  'amount','due','loan','number','late_penalty_pct','late_mora_pct','late_window_days')
-            if (not current or current['state'] not in ('A_RECEBER','ATRASADO')
+                  'amount','due','loan','number','late_penalty_pct','late_mora_pct','late_window_days','edit_revision')
+            if (not current or current.get('edit_pending') or current['state'] not in ('A_RECEBER','ATRASADO')
                     or not inter.receiver_matches(s,current)
                     or any(current.get(k)!=ch.get(k) for k in keys)):
                 st.session_state.pop(state_key,None)
@@ -354,6 +354,19 @@ def show_charge(db,config,s,configured,ch,*,debtor,creditor):
     penalty,mora,_=inter.late_terms(ch)
     if penalty or mora:
         st.caption(f'ENCARGOS DESTA EMISSÃO: MULTA {penalty:.2f}% • MORA MENSAL {mora:.2f}%'.replace('.',','))
+    if ch.get('edit_pending'):
+        st.warning('ALTERAÇÃO DE VALOR/VENCIMENTO PENDENTE NO INTER. A FATURA, O PIX E O CANCELAMENTO FICAM BLOQUEADOS ATÉ A CONFIRMAÇÃO.')
+        if same_account and st.button('ATUALIZAR EDIÇÃO NO INTER',key='inter_edit_sync_'+ref):
+            try:
+                from ontera_installment_edit import reconcile
+                with st.spinner('CONSULTANDO A EDIÇÃO...'):
+                    with inter.API(s) as api: outcome,_=reconcile(db,api,ref)
+                st.session_state['inter_message']='EDIÇÃO: '+outcome
+                st.session_state.pop('inter_invoice_prepared',None)
+                st.rerun()
+            except inter.InterError as e: st.warning(str(e))
+            except Exception: st.error('NÃO FOI POSSÍVEL CONSULTAR A EDIÇÃO. TENTE NOVAMENTE.')
+        return
     if ch['message']: st.warning(ch['message'])
     if ch['state']=='RECEBIDO':
         st.success('BAIXA CONFIRMADA: '+str(ch['paid_date'])+' • '+str(ch['paid_method'])+' • '+formatted(ch.get('paid_amount') or ch['amount']))

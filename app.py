@@ -988,6 +988,11 @@ def signature_panel(l,p,c,items):
     if not confirmed or not valid or len(set(names))!=4:
         st.error('Confirme o envio, informe quatro nomes distintos e o contato do cliente quando exigido pelo canal.'); return
     with db() as conn:
+        if not conn.execute('SELECT id FROM loans WHERE id=%s FOR UPDATE',(lid,)).fetchone():
+            st.error('CONTRATO NÃO LOCALIZADO.'); return
+        if conn.execute("SELECT to_regclass('ontera_installment_edits') IS NOT NULL AS ready").fetchone()['ready']:
+            if conn.execute("SELECT 1 FROM ontera_installment_edits e JOIN installments i ON i.id=e.installment AND i.loan=e.loan WHERE e.loan=%s AND e.state IN ('PENDENTE','APLICADA') LIMIT 1",(lid,)).fetchone():
+                st.error('CONTRATO COM ALTERAÇÃO FINANCEIRA. NOVA EMISSÃO BLOQUEADA.'); return
         if l.get('_renegotiation'):
             agreement=conn.execute('SELECT * FROM renegotiations WHERE new_loan=%s FOR UPDATE',(lid,)).fetchone()
             if not agreement or agreement['state']!='PENDENTE':
@@ -1281,7 +1286,7 @@ def signatures_page():
                 st.link_button(f'ABRIR PDF ASSINADO — {lid}',details['files']['signed'])
             st.link_button(f'PAINEL AUTENTIQUE — {lid}','https://painel.autentique.com.br/')
 
-def emit_documents(l):
+def emit_documents(l,edit_history=None):
     if l.get('replacement_id'):
         st.info(f"CONTRATO RENEGOCIADO PELO ACORDO {l['replacement_id']}. NOVA EMISSÃO BLOQUEADA PARA EVITAR COBRANÇA DUPLICADA."); return
     l=dict(l)
@@ -1295,6 +1300,13 @@ def emit_documents(l):
     p=query('SELECT * FROM people WHERE id=%s',(l['client'],))[0]
     c=query('SELECT * FROM people WHERE id=%s',(l['creditor'],))[0]
     items=query('SELECT * FROM installments WHERE loan=%s ORDER BY number',(l['id'],))
+    if edit_history and any(e['state']=='PENDENTE' for e in edit_history):
+        st.info('DOCUMENTOS: AGUARDE A CONCLUSÃO DA ALTERAÇÃO. OS ORIGINAIS PERMANECEM NO AUTENTIQUE, QUANDO ENVIADOS.')
+        return
+    if edit_history and any(e['state']=='APLICADA' for e in edit_history):
+        # Do not recreate an altered contract or issue a second title.
+        st.info('CONTRATO COM ALTERAÇÃO FINANCEIRA. OS TÍTULOS ORIGINAIS NÃO FORAM ALTERADOS. CONSULTE OS DOCUMENTOS JÁ ENVIADOS NA ABA ASSINATURAS. NOVA EMISSÃO DE TERMO, PROMISSÓRIA E ASSINATURA BLOQUEADA PARA EVITAR DUPLICIDADE.')
+        return
     st.caption('Minutas para revisão jurídica. Revise identidade visual, testemunhas e encargos fixos do modelo. Não emita novos títulos para dívida já representada por títulos vigentes.')
     if l['notes'] in ('Por parcela','Única'):
         try:
@@ -2327,7 +2339,7 @@ def consultas_credito_page(ready, embedded=False):
 
 scpc_ready=preparar_scpc()
 from ontera_inter_ui import PAGE as INTER_PAGE, render as inter_page
-st.sidebar.title('Sistema • V3.8.12 WEB')
+st.sidebar.title('Sistema • V3.8.13 WEB')
 st.sidebar.caption('GESTÃO DE EMPRÉSTIMOS')
 pages=['Dashboard','Clientes','Credores','Empréstimos','Consultar contratos','Financeiro','Controle de caixa','Relatórios','Assinaturas','Renegociações',SCPC_PAGE,INTER_PAGE]
 icons=['▦','♙','◆','＋','⌕','＄','▣','▤','✎','↔','⌕','＄']
@@ -2660,6 +2672,19 @@ elif page=='Consultar contratos':
     st.caption('Localize contratos cadastrados e consulte parcelas e documentos.')
     debtor=select_debtor('consult')
     if debtor is None: st.stop()
+    import ontera_inter as inter
+    import ontera_installment_edit as installment_edit
+    import ontera_installment_edit_ui as installment_edit_ui
+    try:
+        if not st.session_state.get('_inter_schema_ready_3813'):
+            inter.initialize(db)
+            st.session_state['_inter_schema_ready_3813']=True
+    except Exception:
+        st.error('NÃO FOI POSSÍVEL INICIALIZAR A ALTERAÇÃO DE PARCELAS. CONFIRA AS PERMISSÕES DO BANCO DE DADOS.')
+        st.stop()
+    if st.session_state.get('edit_notice'):
+        st.info(st.session_state.pop('edit_notice'))
+    installment_edit_ui.poll_edits(db,query,config,debtor['id'])
     ls=query("SELECT l.*, p.name AS cliente,p.tax AS cpf,c.name AS credor, "+AGREEMENT_FIELDS+" FROM loans l JOIN people p ON p.id=l.client JOIN people c ON c.id=l.creditor "+AGREEMENT_JOINS+" WHERE l.client=%s ORDER BY l.issued DESC,l.id DESC",(debtor['id'],))
     st.caption(f'{len(ls)} contrato(s) encontrado(s)')
     for l in ls:
@@ -2672,9 +2697,14 @@ elif page=='Consultar contratos':
                 data=[dict(x,pago=Decimal(0),saldo=Decimal(0)) for x in query('SELECT * FROM installments WHERE loan=%s ORDER BY number',(selected,))]
             if l.get('replacement_id'): st.info(f"CONTRATO RENEGOCIADO — NOVO ACORDO {l['replacement_id']}")
             cols=st.columns(3)
-            for col,label,val in zip(cols,['Valor contratado','Recebido','Saldo a receber'],[sum(x['capital']+x['interest'] for x in data),sum(x['pago'] for x in data),sum(x['saldo'] for x in data)]): col.metric(label,'R$ '+money(val))
+            for col,label,val in zip(cols,['Valor atualizado do contrato','Recebido','Saldo a receber'],[sum(x['capital']+x['interest'] for x in data),sum(x['pago'] for x in data),sum(x['saldo'] for x in data)]): col.metric(label,'R$ '+money(val))
             st.dataframe(pd.DataFrame([{'Parcela':x['number'],'Vencimento':x['due'].strftime('%d/%m/%Y'),'Valor':'R$ '+money(x['capital']+x['interest']),'Saldo':'R$ '+money(x['saldo']),'Situação':RENEG_LABELS[l['agreement_state']] if l.get('agreement_state') and l['agreement_state']!='ATIVADA' else status(x)} for x in data]),hide_index=True)
-            emit_documents(l)
+            edits=installment_edit.history(query,selected)
+            installment_edit_ui.render(db,query,config,l,data,edits)
+            emit_documents(l,edits)
+            if any(e['state']=='PENDENTE' for e in edits):
+                st.caption('CANCELAMENTO BLOQUEADO ATÉ A CONFIRMAÇÃO DA EDIÇÃO NO BANCO INTER.')
+                continue
             if l.get('agreement_state') or l.get('replacement_id'):
                 st.caption('CONTRATOS VINCULADOS A RENEGOCIAÇÃO NÃO PODEM SER EXCLUÍDOS. CONSULTE O HISTÓRICO NO MÓDULO RENEGOCIAÇÕES.')
                 continue

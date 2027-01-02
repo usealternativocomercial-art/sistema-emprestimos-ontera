@@ -151,7 +151,7 @@ def validate_pix(code):
 
 
 def _is_open(ch):
-    return bool(ch and ch['state'] in ('A_RECEBER','ATRASADO') and ch.get('remote_id'))
+    return bool(ch and not ch.get('edit_pending') and ch['state'] in ('A_RECEBER','ATRASADO') and ch.get('remote_id'))
 
 
 def fetch_invoice(db,api,ref,debtor,creditor):
@@ -180,7 +180,12 @@ def fetch_invoice(db,api,ref,debtor,creditor):
     if not payer_name or not creditor_name:
         _bad('DADOS DO PAGADOR OU CREDOR INCOMPLETOS.')
     pix=validate_pix(pix)
-    bar,line=_verified_boleto(api,ch,data)
+    if ch.get('edit_revision'):
+        from ontera_installment_edit import verified_barcode,validated_updated_pix
+        pix=validated_updated_pix(pix,ch['amount'])
+        bar,line=verified_barcode(api,ch,data)
+    else:
+        bar,line=_verified_boleto(api,ch,data)
     emitted=remote.get('dataEmissao')
     try:
         issued=date.fromisoformat(str(emitted)[:10]) if emitted else None
@@ -190,7 +195,7 @@ def fetch_invoice(db,api,ref,debtor,creditor):
     # A concurrent payment, cancellation, or contract update must not be ignored.
     current=inter.read_charge(db,ref)
     keys=('remote_id','amount','due','loan','number','payer_tax','creditor_tax','receiver_tax',
-          'creditor_id','account','late_penalty_pct','late_mora_pct','late_window_days')
+          'creditor_id','account','late_penalty_pct','late_mora_pct','late_window_days','edit_revision')
     if (not _is_open(current) or not inter.receiver_matches(api.s,current)
             or any(current.get(k)!=ch.get(k) for k in keys)):
         _bad('A COBRANÇA FOI ALTERADA. ATUALIZE A SITUAÇÃO.')

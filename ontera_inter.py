@@ -126,6 +126,11 @@ LEFT JOIN (SELECT SUM(amount) paid,SUM(charges) charges,SUM(discount) discount
 class InterError(Exception):
     pass
 
+class InterHTTPError(InterError):
+    def __init__(self,status_code):
+        self.status_code=status_code
+        super().__init__(f"INTER RETORNOU HTTP {status_code}. CONFIRA PERMISSÕES, DADOS E DISPONIBILIDADE.")
+
 def digits(x):
     return re.sub(r'[^0-9]','',str(x or ''))
 
@@ -219,7 +224,7 @@ class API:
         except (requests.RequestException,OSError,ValueError):
             raise InterError('NÃO FOI POSSÍVEL CONFIRMAR A RESPOSTA DO INTER. CONFIRA CERTIFICADO, CONEXÃO E PERMISSÕES.') from None
         if not 200<=r.status_code<300:
-            raise InterError(f'INTER RETORNOU HTTP {r.status_code}. CONFIRA PERMISSÕES, DADOS E DISPONIBILIDADE.')
+            raise InterHTTPError(r.status_code)
         return r
     def auth(self):
         if self.token and time.monotonic()<self.until:
@@ -271,6 +276,14 @@ class API:
         if not data.startswith(b'%PDF-') or len(data)>5_000_000:
             raise InterError('PDF DO INTER INVÁLIDO.')
         return data
+    def edit(self,remote,payload):
+        if not self.write or not self.s.enabled:
+            raise InterError('EDIÇÃO NÃO PERMITIDA.')
+        if not payload or set(payload)-{'dataVencimento','valorNominal'}:
+            raise InterError('DADOS DA EDIÇÃO INVÁLIDOS.')
+        return self.object(self.call('PATCH','/'+normalize_uuid(remote),json=payload))
+    def edit_status(self,code):
+        return self.object(self.call('GET','/edicao/'+normalize_uuid(code)))
     def cancel(self,remote,reason):
         self.call('POST','/'+normalize_uuid(remote)+'/cancelar',json={'motivoCancelamento':reason})
 
@@ -292,6 +305,8 @@ def initialize(db):
             AND attnotnull AND NOT attisdropped""").fetchone()['ready']
         if not fees_ready:
             conn.execute(MIGRATION_387)
+        from ontera_installment_edit import initialize_locked
+        initialize_locked(conn)
 
 def balance(conn,iid):
     if not conn.execute('SELECT id FROM installments WHERE id=%s FOR UPDATE',(iid,)).fetchone():
@@ -398,7 +413,8 @@ def reserve(db,s,iid,expected,payer,days,*,expected_creditor=None,beneficiary=No
 def mark_error(db,ref,message):
     with db() as conn:
         conn.execute("""UPDATE ontera_inter_charges SET message=%s,checked_at=now()
-          WHERE ref=%s AND state NOT IN ('RECEBIDO','CANCELADO','EXPIRADO','FALHA_EMISSAO')""",(message,ref))
+          WHERE ref=%s AND state NOT IN ('RECEBIDO','CANCELADO','EXPIRADO','FALHA_EMISSAO')
+          AND edit_pending IS NULL""",(message,ref))
 
 def issue(db,api,iid,expected,payer,days,**authorization):
     # Authenticate first: a config failure does not reserve a nonexistent issue.
@@ -502,6 +518,9 @@ def read_charge(db,ref):
 def sync_one(db,api,ref):
     ch=read_charge(db,ref)
     if not ch or ch['state'] in FINAL: return False
+    if ch.get('edit_pending'):
+        from ontera_installment_edit import reconcile
+        return reconcile(db,api,ref)[1]
     if not receiver_matches(api.s,ch):
         raise InterError('CONTA DE ORIGEM DA COBRANÇA NÃO CONFERE.')
     if not ch['remote_id']:
@@ -515,19 +534,29 @@ def sync_one(db,api,ref):
     except InterError as e:
         with db() as conn:
             conn.execute("""UPDATE ontera_inter_charges SET state='REVISAR',message=%s,checked_at=now()
-                WHERE ref=%s AND state NOT IN ('RECEBIDO','CANCELADO','EXPIRADO','FALHA_EMISSAO')""",(str(e),ref))
+                WHERE ref=%s AND state NOT IN ('RECEBIDO','CANCELADO','EXPIRADO','FALHA_EMISSAO')
+                AND edit_pending IS NULL AND edit_revision=%s""",(str(e),ref,ch.get('edit_revision',0)))
         return False
     if state=='RECEBIDO':
         gross,extra=payment_values(data['cobranca'],ch,d)
     if state=='MARCADO_RECEBIDO': state='REVISAR'
     pdf=None
-    if state in ('A_RECEBER','ATRASADO') and not ch['pdf']:
-        try: pdf=api.pdf(ch['remote_id'])
-        except InterError: pass
+    refreshed=bool(ch.get('edit_revision'))
+    if state in ('A_RECEBER','ATRASADO'):
+        if refreshed:
+            # After an edit the bank may expose nominal/date before its
+            # payment instruments propagate. Do not cache an old barcode/PDF.
+            from ontera_installment_edit import updated_instruments
+            pix,pdf=updated_instruments(api,ch,data,fetch_pdf=not ch.get('pdf'))
+        elif not ch['pdf']:
+            try: pdf=api.pdf(ch['remote_id'])
+            except InterError: pass
     with db() as conn:
         current=balance(conn,ch['installment'])
         locked=conn.execute('SELECT * FROM ontera_inter_charges WHERE ref=%s FOR UPDATE',(ref,)).fetchone()
-        if locked['state'] in FINAL: return False
+        if not locked or locked['state'] in FINAL: return False
+        if locked.get('edit_pending') or locked.get('edit_revision',0)!=ch.get('edit_revision',0):
+            return False
         if state=='RECEBIDO':
             if (current['blocked'] or current['balance']!=locked['amount'] or digits(current['creditor_tax'])!=locked['creditor_tax']
                 or digits(current['payer_tax'])!=locked['payer_tax']
@@ -553,27 +582,33 @@ def sync_one(db,api,ref):
 
 def sync_batch(db,api,limit=30):
     with db() as conn:
-        refs=conn.execute("""SELECT ref FROM ontera_inter_charges WHERE account=%s AND receiver_tax=%s
-            AND state NOT IN ('RECEBIDO','CANCELADO','EXPIRADO','FALHA_EMISSAO')
-            ORDER BY checked_at NULLS FIRST,created_at LIMIT %s""",(api.s.account,api.s.tax,limit)).fetchall()
-    total=errors=0
+        refs=conn.execute("""SELECT ch.ref,ch.edit_pending FROM ontera_inter_charges ch
+            LEFT JOIN ontera_installment_edits e ON e.id=ch.edit_pending
+            WHERE ch.account=%s AND ch.receiver_tax=%s
+            AND ch.state NOT IN ('RECEBIDO','CANCELADO','EXPIRADO','FALHA_EMISSAO')
+            ORDER BY COALESCE(e.checked_at,ch.checked_at) NULLS FIRST,ch.created_at LIMIT %s""",(api.s.account,api.s.tax,limit)).fetchall()
+    total=errors=processed=edit_checks=0
     for row in refs:
+        if row.get('edit_pending'):
+            if edit_checks>=5: continue
+            edit_checks+=1
+        processed+=1
         try: total+=int(sync_one(db,api,row['ref']))
         except InterError as e:
             mark_error(db,row['ref'],str(e)); errors+=1
         # Moderate API request rate.
         time.sleep(0.35)
-    return len(refs),total,errors
+    return processed,total,errors
 
 def cancel_charge(db,api,ref,reason):
     ch=read_charge(db,ref)
-    if not ch or ch['state'] not in ('A_RECEBER','ATRASADO','EM_PROCESSAMENTO','PROTESTO','CANCELAMENTO') or not ch['remote_id']:
+    if not ch or ch.get('edit_pending') or ch['state'] not in ('A_RECEBER','ATRASADO','EM_PROCESSAMENTO','PROTESTO','CANCELAMENTO') or not ch['remote_id']:
         raise InterError('COBRANÇA NÃO DISPONÍVEL PARA CANCELAMENTO.')
     if not receiver_matches(api.s,ch): raise InterError('CONTA INTER NÃO CONFERE.')
     if not reason.strip() or len(reason)>50: raise InterError('INFORME O MOTIVO (ATÉ 50 CARACTERES).')
     api.auth()
     with db() as conn:
         n=conn.execute("""UPDATE ontera_inter_charges SET state='CANCELAMENTO',message='AGUARDANDO CONFIRMAÇÃO DO BANCO'
-          WHERE ref=%s AND state IN ('A_RECEBER','ATRASADO','EM_PROCESSAMENTO','PROTESTO','CANCELAMENTO')""",(ref,)).rowcount
+          WHERE ref=%s AND edit_pending IS NULL AND state IN ('A_RECEBER','ATRASADO','EM_PROCESSAMENTO','PROTESTO','CANCELAMENTO')""",(ref,)).rowcount
         if n!=1: raise InterError('SITUAÇÃO ALTERADA; ATUALIZE ANTES DE CANCELAR.')
     api.cancel(ch['remote_id'],reason.strip())

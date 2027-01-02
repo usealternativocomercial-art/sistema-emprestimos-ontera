@@ -68,11 +68,13 @@ def _locked_contract(conn, loan, confirmed_ip):
     ids={i['id'] for i in installments}
     rows=conn.execute('''SELECT ref,installment,loan,number,creditor_tax,account,payer_tax,amount,
               due,state,remote_id,payment_id,paid_amount,paid_date,paid_method,receiver_tax,
-              creditor_id,late_penalty_pct,late_mora_pct,late_window_days
+              creditor_id,late_penalty_pct,late_mora_pct,late_window_days,edit_pending,edit_revision
               FROM ontera_inter_charges WHERE loan=%s OR installment=ANY(%s)
               ORDER BY ref FOR UPDATE''',(loan,list(ids))).fetchall()
     if any(ch['installment'] not in ids or ch['loan']!=loan for ch in rows):
         raise inter.InterError('VÍNCULO DA COBRANÇA DIVERGENTE. CONFIRA ANTES DE CANCELAR.')
+    if any(ch.get('edit_pending') for ch in rows):
+        raise inter.InterError('CONTRATO COM EDIÇÃO DE BOLEPIX PENDENTE. AGUARDE A CONFIRMAÇÃO ANTES DE CANCELAR.')
     if any(_has_payment(ch) for ch in rows):
         raise inter.InterError(PAID)
     return rows
@@ -83,7 +85,7 @@ def _identity(ch):
     return (ch['ref'],str(ch.get('remote_id')),ch['installment'],ch['loan'],
             ch['number'],ch['account'],ch.get('receiver_tax',ch['creditor_tax']),
             ch['payer_tax'],ch['creditor_tax'],ch.get('creditor_id'),ch['amount'],ch['due'],
-            inter.late_terms(ch))
+            inter.late_terms(ch),ch.get('edit_revision',0))
 
 
 def _current(rows, observed):
